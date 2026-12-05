@@ -6,6 +6,10 @@ on:
     tags: [ "v*" ]
   workflow_dispatch: # Allows manual trigger from GitHub UI
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-android:
     runs-on: ubuntu-latest

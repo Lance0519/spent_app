@@ -44,8 +44,8 @@ function withAndroidHardening(config) {
             keyPassword 'android'
         }
         release {
-            def storePath = findProperty('RELEASE_STORE_FILE') ?: System.getenv('RELEASE_STORE_FILE')
-            if (storePath) {
+            def storePath = (findProperty('RELEASE_STORE_FILE') ?: System.getenv('RELEASE_STORE_FILE') ?: '').toString().trim()
+            if (storePath && file(storePath).exists()) {
                 storeFile file(storePath)
                 storePassword(findProperty('RELEASE_STORE_PASSWORD') ?: System.getenv('RELEASE_STORE_PASSWORD'))
                 keyAlias(findProperty('RELEASE_KEY_ALIAS') ?: System.getenv('RELEASE_KEY_ALIAS'))
@@ -62,8 +62,9 @@ function withAndroidHardening(config) {
     contents = contents.replace(
       /        release \{\s*(?:\/\/[^\n]*\n\s*)*signingConfig signingConfigs\.debug/,
       `        release {
-            def hasReleaseKeystore = (findProperty('RELEASE_STORE_FILE') ?: System.getenv('RELEASE_STORE_FILE')) != null
-            def allowDebugSigning = (findProperty('ALLOW_DEBUG_SIGNING') ?: System.getenv('ALLOW_DEBUG_SIGNING') ?: 'false').toBoolean()
+            def releaseStorePath = (findProperty('RELEASE_STORE_FILE') ?: System.getenv('RELEASE_STORE_FILE') ?: '').toString().trim()
+            def hasReleaseKeystore = releaseStorePath.length() > 0 && file(releaseStorePath).exists()
+            def allowDebugSigning = (findProperty('ALLOW_DEBUG_SIGNING') ?: System.getenv('ALLOW_DEBUG_SIGNING') ?: 'false').toString().toBoolean()
             if (hasReleaseKeystore) {
                 signingConfig signingConfigs.release
             } else if (allowDebugSigning) {
