@@ -9,12 +9,21 @@ import {
 import * as Haptics from 'expo-haptics';
 import tw, { useAppColorScheme } from 'twrnc';
 import { FinanceService, Account, Category } from '../services/FinanceService';
+import { checkAndTriggerBudgetWarning } from '../services/NotificationService';
 import { IconMap } from '../utils/Icons';
 import { useTheme } from '../context/ThemeContext';
 import { useRouter } from 'expo-router';
 import { ReceiptCameraScanner } from './ReceiptCameraScanner';
 import { ReceiptBreakdownList } from './ReceiptBreakdownList';
 import { ReceiptItem, ParsedReceipt, generateFormattedNotes } from '../utils/ReceiptParser';
+import {
+  formatRelativeDateLabel,
+  getCurrentMonthPrefix,
+  getMonthPrefix,
+  parseLocalDate,
+  roundCurrency,
+  toLocalDateString,
+} from '../utils/dates';
 
 export type TransactionData = {
   id: number;
@@ -51,26 +60,37 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
   const [amount, setAmount] = useState('0');
   const [title, setTitle] = useState('');
   const [type, setType] = useState<'expense' | 'income' | 'loan'>('expense');
+  const [isTransferEdit, setIsTransferEdit] = useState(false);
   const [loanDirection, setLoanDirection] = useState<'borrowed' | 'repaid'>('borrowed');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState<number>(1);
-  const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString());
+  const [selectedDate, setSelectedDate] = useState<string>(toLocalDateString());
   const [loanDueDate, setLoanDueDate] = useState<string | null>(null);
   const [selectedTxId, setSelectedTxId] = useState<number | null>(null);
   const [breakdownItems, setBreakdownItems] = useState<ReceiptItem[]>([]);
   const [scannedBillTotal, setScannedBillTotal] = useState<number | undefined>(undefined);
+  const [showKeypadWithBreakdown, setShowKeypadWithBreakdown] = useState(false);
+  const [scanMeta, setScanMeta] = useState<{
+    sourceEngine?: ParsedReceipt['sourceEngine'];
+    filteredLinesCount?: number;
+    dueDate?: string | null;
+    isUtilityBill?: boolean;
+    rawText?: string;
+  } | null>(null);
 
-  // Dynamically derive total price from breakdown items using reduce (Single Source of Truth)
+  // Dynamically derive total price from breakdown items using reduce
   const derivedBreakdownTotal = useMemo(() => {
-    return breakdownItems.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+    return roundCurrency(breakdownItems.reduce((sum, item) => sum + (Number(item.price) || 0), 0));
   }, [breakdownItems]);
 
-  // Immutable update handler feeding derived total directly into the transaction form
+  // Keep receipt's scanned Grand Total intact unless no bill total was detected
   const handleUpdateBreakdownItems = useCallback((updatedItems: ReceiptItem[]) => {
     setBreakdownItems(updatedItems);
-    const newTotal = updatedItems.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
-    setAmount(newTotal.toFixed(2));
-  }, []);
+    if (scannedBillTotal === undefined) {
+      const newTotal = roundCurrency(updatedItems.reduce((sum, item) => sum + (Number(item.price) || 0), 0));
+      setAmount(newTotal.toFixed(2));
+    }
+  }, [scannedBillTotal]);
 
   // App data caches
   const [categories, setCategories] = useState<Category[]>([]);
@@ -82,15 +102,33 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
   const [showScanner, setShowScanner] = useState(false);
   const [calendarViewDate, setCalendarViewDate] = useState<Date>(new Date());
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+  const [isSheetOpen, setIsSheetOpen] = useState(false);
+
+  const renderBackdrop = useCallback(
+    (backdropProps: any) => (
+      <BottomSheetBackdrop
+        {...backdropProps}
+        disappearsOnIndex={-1}
+        appearsOnIndex={0}
+        opacity={0.5}
+        pressBehavior="close"
+      />
+    ),
+    []
+  );
 
   useEffect(() => {
+    if (!isSheetOpen) {
+      setIsKeyboardVisible(false);
+      return;
+    }
     const showSub = Keyboard.addListener('keyboardDidShow', () => setIsKeyboardVisible(true));
     const hideSub = Keyboard.addListener('keyboardDidHide', () => setIsKeyboardVisible(false));
     return () => {
       showSub.remove();
       hideSub.remove();
     };
-  }, []);
+  }, [isSheetOpen]);
 
   const loadData = () => {
     try {
@@ -109,13 +147,16 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
   const resetForm = () => {
     setAmount('0');
     setTitle('');
+    setIsTransferEdit(false);
     setSelectedCategory('');
     setSelectedTxId(null);
-    setSelectedDate(new Date().toISOString());
+    setSelectedDate(toLocalDateString());
     setLoanDueDate(null);
     setLoanDirection('borrowed');
     setBreakdownItems([]);
     setScannedBillTotal(undefined);
+    setShowKeypadWithBreakdown(false);
+    setScanMeta(null);
   };
 
   const handleScanSuccess = (parsed: ParsedReceipt) => {
@@ -126,32 +167,61 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
       setScannedBillTotal(parsed.totalAmount);
       setAmount(parsed.totalAmount.toFixed(2));
     } else if (parsed.items && parsed.items.length > 0) {
-      const calculatedTotal = parsed.items.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+      const calculatedTotal = roundCurrency(parsed.items.reduce((sum, item) => sum + (Number(item.price) || 0), 0));
       setAmount(calculatedTotal.toFixed(2));
       setScannedBillTotal(calculatedTotal);
     }
-    if (parsed.items && parsed.items.length > 0) {
-      setBreakdownItems(parsed.items);
-    }
+    setBreakdownItems(parsed.items || []);
+    setShowKeypadWithBreakdown(false);
+    setScanMeta({
+      sourceEngine: parsed.sourceEngine,
+      filteredLinesCount: parsed.filteredLinesCount,
+      dueDate: parsed.dueDate || null,
+      isUtilityBill: parsed.isUtilityBill,
+      rawText: parsed.rawText,
+    });
     if (parsed.date) {
-      try {
-        setSelectedDate(new Date(parsed.date).toISOString());
-      } catch {
-        setSelectedDate(new Date().toISOString());
-      }
+      setSelectedDate(parsed.date);
+    } else {
+      setSelectedDate(toLocalDateString());
     }
     setType('expense');
+    setIsTransferEdit(false);
 
-    // Auto-match category based on merchant name
+    // Auto-match category: prefer learned merchant history, then categoryHint, then merchant keyword heuristics
+    const freshCats = categories.length > 0 ? categories : FinanceService.getCategories();
+    const expenseCats = freshCats.filter(c => c.type === 'expense');
+
+    if (parsed.merchant) {
+      const learned = FinanceService.getLearnedCategoryForMerchant(parsed.merchant);
+      if (learned) {
+        const learnedMatch = expenseCats.find(c => c.name.toLowerCase() === learned.toLowerCase());
+        if (learnedMatch) {
+          setSelectedCategory(learnedMatch.name);
+          return;
+        }
+      }
+    }
+
+    if (parsed.categoryHint) {
+      const hintLower = parsed.categoryHint.toLowerCase();
+      const hintMatch = expenseCats.find(
+        c => c.name.toLowerCase() === hintLower || c.name.toLowerCase().includes(hintLower)
+      );
+      if (hintMatch) {
+        setSelectedCategory(hintMatch.name);
+        return;
+      }
+    }
+
     if (parsed.merchant) {
       const lower = parsed.merchant.toLowerCase();
-      const expenseCats = categories.filter(c => c.type === 'expense');
       const matched = expenseCats.find(c => {
         const catLower = c.name.toLowerCase();
         if (lower.includes(catLower)) return true;
-        if (catLower === 'groceries' && (lower.includes('mart') || lower.includes('super') || lower.includes('market') || lower.includes('puregold') || lower.includes('sm') || lower.includes('robinsons') || lower.includes('savemore'))) return true;
+        if (catLower === 'groceries' && (lower.includes('mart') || lower.includes('super') || lower.includes('market') || lower.includes('puregold') || lower.includes('sm') || lower.includes('robinsons') || lower.includes('savemore') || lower.includes('landers') || lower.includes('s&r'))) return true;
         if (catLower === 'food' && (lower.includes('restaurant') || lower.includes('jollibee') || lower.includes('mcdonald') || lower.includes('cafe') || lower.includes('coffee') || lower.includes('starbucks') || lower.includes('bakery') || lower.includes('kfc') || lower.includes('chowking') || lower.includes('dunkin'))) return true;
-        if (catLower === 'utilities' && (lower.includes('meralco') || lower.includes('electric') || lower.includes('water') || lower.includes('maynilad') || lower.includes('manila water') || lower.includes('telecom') || lower.includes('pldt') || lower.includes('globe') || lower.includes('smart'))) return true;
+        if ((catLower.includes('utilit') || catLower.includes('bill')) && (lower.includes('meralco') || lower.includes('electric') || lower.includes('water') || lower.includes('maynilad') || lower.includes('manila water') || lower.includes('telecom') || lower.includes('pldt') || lower.includes('globe') || lower.includes('smart') || lower.includes('converge'))) return true;
         if (catLower === 'transport' && (lower.includes('grab') || lower.includes('shell') || lower.includes('petron') || lower.includes('caltex') || lower.includes('gas') || lower.includes('fuel'))) return true;
         return false;
       });
@@ -170,6 +240,7 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
       if (avail.length > 0) setSelectedCategory(avail[0].name);
       const accs = FinanceService.getAccounts();
       if (accs.length > 0) setSelectedAccountId(accs[0].id);
+      setIsSheetOpen(true);
       bottomSheetRef.current?.expand();
     },
     openEdit: (tx: TransactionData) => {
@@ -177,15 +248,19 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
       setSelectedTxId(tx.id);
       setTitle(tx.title);
       setAmount(Math.abs(tx.amount).toString());
+      const isTransfer = tx.type === 'transfer';
+      setIsTransferEdit(isTransfer);
       const txType = (tx.type === 'loan' ? 'loan' : tx.type === 'income' ? 'income' : 'expense') as 'expense' | 'income' | 'loan';
       setType(txType);
       if (txType === 'loan') {
         setLoanDirection(tx.amount >= 0 ? 'borrowed' : 'repaid');
         setLoanDueDate(tx.due_date || null);
+      } else {
+        setLoanDueDate(null);
       }
       setSelectedCategory(tx.category || '');
       setSelectedAccountId(tx.account_id || 1);
-      setSelectedDate(tx.date || new Date().toISOString());
+      setSelectedDate(tx.date || toLocalDateString());
       try {
         const splits = FinanceService.getSplitTransactions(tx.id);
         if (splits && splits.length > 0) {
@@ -200,6 +275,7 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
       } catch {
         setBreakdownItems([]);
       }
+      setIsSheetOpen(true);
       bottomSheetRef.current?.expand();
     },
     openScanner: () => {
@@ -210,10 +286,12 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
       if (avail.length > 0) setSelectedCategory(avail[0].name);
       const accs = FinanceService.getAccounts();
       if (accs.length > 0) setSelectedAccountId(accs[0].id);
+      setIsSheetOpen(true);
       bottomSheetRef.current?.expand();
       setShowScanner(true);
     },
     close: () => {
+      setIsSheetOpen(false);
       bottomSheetRef.current?.close();
     },
   }));
@@ -276,30 +354,34 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
 
   const handleSave = () => {
     triggerHaptic();
-    const finalAmount = breakdownItems.length > 0 ? derivedBreakdownTotal : evaluateMath(amount);
+    const typedAmount = evaluateMath(amount);
+    const finalAmount = typedAmount > 0 ? typedAmount : derivedBreakdownTotal;
     if (finalAmount <= 0) {
       Alert.alert('Invalid Amount', 'Please enter an amount greater than 0.');
       return;
     }
 
     try {
-      const catName = selectedCategory || title || (type === 'loan' ? 'Loan' : type === 'income' ? 'Salary' : 'Other');
+      const catName = selectedCategory || title || (isTransferEdit ? 'Transfer' : type === 'loan' ? 'Loan' : type === 'income' ? 'Salary' : 'Other');
       const txTitle = title.trim() || catName;
       const targetAccountId = selectedAccountId || (accounts[0]?.id || 1);
 
-      let signedAmount = finalAmount;
-      if (type === 'expense') {
-        signedAmount = -Math.abs(finalAmount);
+      let signedAmount = roundCurrency(finalAmount);
+      if (isTransferEdit) {
+        signedAmount = -Math.abs(signedAmount);
+      } else if (type === 'expense') {
+        signedAmount = -Math.abs(signedAmount);
       } else if (type === 'income') {
-        signedAmount = Math.abs(finalAmount);
+        signedAmount = Math.abs(signedAmount);
       } else if (type === 'loan') {
-        signedAmount = loanDirection === 'borrowed' ? Math.abs(finalAmount) : -Math.abs(finalAmount);
+        signedAmount = loanDirection === 'borrowed' ? Math.abs(signedAmount) : -Math.abs(signedAmount);
       }
 
-      const txDate = selectedDate || new Date().toISOString();
-      const dueDate = type === 'loan' ? loanDueDate : null;
+      const txDate = selectedDate || toLocalDateString();
+      const dueDate = !isTransferEdit && type === 'loan' ? loanDueDate : null;
+      const effectiveType = isTransferEdit ? 'transfer' : type;
 
-      const finalNotes = breakdownItems.length > 0
+      const baseNotes = breakdownItems.length > 0
         ? generateFormattedNotes(
             txTitle,
             txDate ? txDate.split('T')[0] : null,
@@ -308,6 +390,9 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
             currencySymbol
           )
         : null;
+      const finalNotes = baseNotes && scanMeta?.isUtilityBill && scanMeta?.dueDate
+        ? `Due Date: ${scanMeta.dueDate}\n${baseNotes}`
+        : baseNotes;
 
       const splitPayload = breakdownItems.length > 0
         ? breakdownItems.map(item => ({ description: item.description, price: item.price }))
@@ -318,7 +403,7 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
           selectedTxId,
           txTitle,
           signedAmount,
-          type,
+          effectiveType,
           catName,
           txDate,
           targetAccountId,
@@ -330,7 +415,7 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
         FinanceService.addTransaction(
           txTitle,
           signedAmount,
-          type,
+          effectiveType,
           catName,
           txDate,
           targetAccountId,
@@ -340,12 +425,28 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
         );
       }
 
+      if (effectiveType === 'expense') {
+        try {
+          const matchingBudget = FinanceService.getBudgets().find(b => b.category === catName);
+          if (matchingBudget && matchingBudget.amount > 0) {
+            const currentMonth = getCurrentMonthPrefix();
+            const monthExpenses = FinanceService.getTransactions({ type: 'expense', category: catName });
+            const spentThisMonth = roundCurrency(
+              monthExpenses
+                .filter((t: any) => getMonthPrefix(t.date) === currentMonth)
+                .reduce((sum: number, t: any) => sum + Math.abs(Number(t.amount) || 0), 0)
+            );
+            checkAndTriggerBudgetWarning(catName, spentThisMonth, matchingBudget.amount, currencySymbol);
+          }
+        } catch {}
+      }
+
       bottomSheetRef.current?.close();
       resetForm();
       onSuccess?.();
     } catch (e) {
       console.error(e);
-      Alert.alert('Error', 'Failed to save transaction.');
+      Alert.alert('Error', (e as Error).message || 'Failed to save transaction.');
     }
   };
 
@@ -370,19 +471,7 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
     );
   };
 
-  const formatDateLabel = (isoString: string) => {
-    try {
-      const d = new Date(isoString);
-      const today = new Date();
-      if (d.toDateString() === today.toDateString()) return 'Today';
-      const yesterday = new Date();
-      yesterday.setDate(today.getDate() - 1);
-      if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
-      return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-    } catch {
-      return 'Date';
-    }
-  };
+  const formatDateLabel = (isoString: string) => formatRelativeDateLabel(isoString);
 
   const activeCategories = categories.filter(c => c.type === type);
   const currentMathResult = amount.includes('+') || amount.includes('-') ? evaluateMath(amount) : null;
@@ -405,19 +494,20 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
     for (let day = 1; day <= daysCount; day++) {
       const currentDayDate = new Date(year, month, day);
       const isSelected = isDueDate
-        ? loanDueDate && new Date(loanDueDate).toDateString() === currentDayDate.toDateString()
-        : new Date(selectedDate).toDateString() === currentDayDate.toDateString();
+        ? loanDueDate && parseLocalDate(loanDueDate).toDateString() === currentDayDate.toDateString()
+        : parseLocalDate(selectedDate).toDateString() === currentDayDate.toDateString();
 
       days.push(
         <TouchableOpacity
           key={`day-${day}`}
           onPress={() => {
             triggerHaptic();
+            const localStr = toLocalDateString(currentDayDate);
             if (isDueDate) {
-              setLoanDueDate(currentDayDate.toISOString());
+              setLoanDueDate(localStr);
               setShowDueDatePicker(false);
             } else {
-              setSelectedDate(currentDayDate.toISOString());
+              setSelectedDate(localStr);
               setShowDatePicker(false);
             }
           }}
@@ -487,57 +577,73 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
         index={-1}
         snapPoints={snapPoints}
         enablePanDownToClose
-        backdropComponent={props => <BottomSheetBackdrop {...props} disappearsOnIndex={-1} appearsOnIndex={0} opacity={0.5} pressBehavior="close" />}
+        onChange={(idx) => setIsSheetOpen(idx >= 0)}
+        onClose={() => setIsSheetOpen(false)}
+        backdropComponent={renderBackdrop}
         backgroundStyle={{ backgroundColor: isDark ? '#141218' : '#FEF7FF', borderTopLeftRadius: 24, borderTopRightRadius: 24 }}
         handleIndicatorStyle={{ backgroundColor: isDark ? '#334155' : '#cbd5e1' }}
       >
         <BottomSheetScrollView contentContainerStyle={tw`px-6 pt-2 pb-10`} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+          {!isSheetOpen ? (
+            <View style={tw`h-4`} />
+          ) : (
+            <>
           
           {/* Header Row: Segmented Control & Scan Receipt Button */}
           <View style={tw`flex-row items-center justify-between mb-3 gap-2`}>
-            <View style={tw`flex-1 flex-row bg-[#F3EDF7] dark:bg-[#211F26] rounded-2xl p-1`}>
-              {(['expense', 'income', 'loan'] as const).map(tabType => (
-                <TouchableOpacity
-                  key={tabType}
-                  onPress={() => handleTypeChange(tabType)}
-                  style={[
-                    tw`flex-1 py-2.5 rounded-xl items-center min-h-[44px] justify-center`,
-                    type === tabType ? tw`bg-[#ECE6F0] dark:bg-[#2B2930] shadow-sm` : null,
-                  ]}
-                >
-                  <Text
+            {isTransferEdit ? (
+              <View style={tw`flex-1 flex-row items-center bg-blue-50 dark:bg-blue-500/15 rounded-2xl px-4 py-2.5 min-h-[44px]`}>
+                <Text style={tw`font-bold text-sm text-blue-600 dark:text-blue-400`}>
+                  Transfer / Goal Contribution
+                </Text>
+              </View>
+            ) : (
+              <View style={tw`flex-1 flex-row bg-[#F3EDF7] dark:bg-[#211F26] rounded-2xl p-1`}>
+                {(['expense', 'income', 'loan'] as const).map(tabType => (
+                  <TouchableOpacity
+                    key={tabType}
+                    onPress={() => handleTypeChange(tabType)}
                     style={[
-                      tw`font-bold text-sm capitalize`,
-                      type === tabType
-                        ? tabType === 'expense'
-                          ? tw`text-rose-500`
-                          : tabType === 'income'
-                          ? tw`text-emerald-500`
-                          : tw`text-amber-500`
-                        : { color: textMuted },
+                      tw`flex-1 py-2.5 rounded-xl items-center min-h-[44px] justify-center`,
+                      type === tabType ? tw`bg-[#ECE6F0] dark:bg-[#2B2930] shadow-sm` : null,
                     ]}
                   >
-                    {tabType}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+                    <Text
+                      style={[
+                        tw`font-bold text-sm capitalize`,
+                        type === tabType
+                          ? tabType === 'expense'
+                            ? tw`text-rose-500`
+                            : tabType === 'income'
+                            ? tw`text-emerald-500`
+                            : tw`text-amber-500`
+                          : { color: textMuted },
+                      ]}
+                    >
+                      {tabType}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
 
-            <TouchableOpacity
-              onPress={() => setShowScanner(true)}
-              style={[
-                tw`flex-row items-center px-3.5 py-2 rounded-2xl border min-h-[44px] justify-center`,
-                { backgroundColor: `${accentColor}15`, borderColor: `${accentColor}35` },
-              ]}
-              accessibilityLabel="Scan receipt"
-            >
-              <Camera size={17} color={accentColor} style={tw`mr-1.5`} />
-              <Text style={[tw`font-bold text-xs`, { color: accentColor }]}>Scan</Text>
-            </TouchableOpacity>
+            {!isTransferEdit && (
+              <TouchableOpacity
+                onPress={() => setShowScanner(true)}
+                style={[
+                  tw`flex-row items-center px-3.5 py-2 rounded-2xl border min-h-[44px] justify-center`,
+                  { backgroundColor: `${accentColor}15`, borderColor: `${accentColor}35` },
+                ]}
+                accessibilityLabel="Scan receipt"
+              >
+                <Camera size={17} color={accentColor} style={tw`mr-1.5`} />
+                <Text style={[tw`font-bold text-xs`, { color: accentColor }]}>Scan</Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           {/* If Loan: Direction selector */}
-          {type === 'loan' && (
+          {!isTransferEdit && type === 'loan' && (
             <View style={tw`flex-row bg-[#F3EDF7] dark:bg-[#211F26] rounded-xl p-1 mb-2.5`}>
               <TouchableOpacity
                 onPress={() => setLoanDirection('borrowed')}
@@ -574,9 +680,26 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
             <View style={tw`flex-row items-center justify-center`}>
               <Text style={[tw`text-3xl font-black mr-1.5`, { color: textMuted }]}>{currencySymbol}</Text>
               <Text style={[tw`text-5xl font-black tracking-tight`, { color: textPrimary }]} numberOfLines={1}>
-                {breakdownItems.length > 0 ? derivedBreakdownTotal.toFixed(2) : amount}
+                {amount}
               </Text>
             </View>
+            {breakdownItems.length > 0 && (
+              <View style={tw`flex-row items-center gap-2 mt-1`}>
+                <Text style={[tw`text-[11px] font-semibold`, { color: accentColor }]}>
+                  {scannedBillTotal !== undefined && Math.abs(evaluateMath(amount) - derivedBreakdownTotal) >= 0.05
+                    ? 'Receipt Grand Total preserved'
+                    : 'Total synced with itemized receipt'}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => setShowKeypadWithBreakdown(prev => !prev)}
+                  style={[tw`px-2 py-0.5 rounded-full border`, { borderColor: `${accentColor}50`, backgroundColor: `${accentColor}15` }]}
+                >
+                  <Text style={[tw`text-[10px] font-bold`, { color: accentColor }]}>
+                    {showKeypadWithBreakdown ? 'Hide Keypad' : 'Edit Total'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
 
           {/* Date Chips Row */}
@@ -603,89 +726,93 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
           </View>
 
           {/* Account Selector */}
-          <View style={tw`mb-2`}>
-            <Text style={[tw`text-[11px] font-bold mb-1 uppercase tracking-wider`, { color: textMuted }]}>
-              Account / Payment Method
-            </Text>
-            <GestureScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} contentContainerStyle={tw`flex-row gap-2 pr-4`}>
-              {accounts.map(acc => {
-                const isSelected = selectedAccountId === acc.id;
-                return (
-                  <TouchableOpacity
-                    key={acc.id}
-                    onPress={() => {
-                      triggerHaptic();
-                      setSelectedAccountId(acc.id);
-                    }}
-                    style={[
-                      tw`flex-row items-center border px-3 py-2 rounded-xl min-h-[44px]`,
-                      isSelected
-                        ? [{ backgroundColor: accentColor, borderColor: accentColor }]
-                        : tw`bg-[#F3EDF7] dark:bg-[#211F26] border-slate-200 dark:border-slate-800`,
-                    ]}
-                  >
-                    {acc.type === 'cash' ? <Wallet size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
-                     acc.type === 'ewallet' ? <Smartphone size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
-                     acc.type === 'credit' ? <CreditCard size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
-                     <Building2 size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} />}
-                    <Text style={[tw`font-bold text-xs`, { color: isSelected ? textOnAccent : textSecondary }]}>
-                      {acc.name}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </GestureScrollView>
-          </View>
+          {!isTransferEdit && (
+            <View style={tw`mb-2`}>
+              <Text style={[tw`text-[11px] font-bold mb-1 uppercase tracking-wider`, { color: textMuted }]}>
+                Account / Payment Method
+              </Text>
+              <GestureScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} contentContainerStyle={tw`flex-row gap-2 pr-4`}>
+                {accounts.map(acc => {
+                  const isSelected = selectedAccountId === acc.id;
+                  return (
+                    <TouchableOpacity
+                      key={acc.id}
+                      onPress={() => {
+                        triggerHaptic();
+                        setSelectedAccountId(acc.id);
+                      }}
+                      style={[
+                        tw`flex-row items-center border px-3 py-2 rounded-xl min-h-[44px]`,
+                        isSelected
+                          ? [{ backgroundColor: accentColor, borderColor: accentColor }]
+                          : tw`bg-[#F3EDF7] dark:bg-[#211F26] border-slate-200 dark:border-slate-800`,
+                      ]}
+                    >
+                      {acc.type === 'cash' ? <Wallet size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
+                       acc.type === 'ewallet' ? <Smartphone size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
+                       acc.type === 'credit' ? <CreditCard size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} /> :
+                       <Building2 size={14} color={isSelected ? textOnAccent : '#64748b'} style={tw`mr-1.5`} />}
+                      <Text style={[tw`font-bold text-xs`, { color: isSelected ? textOnAccent : textSecondary }]}>
+                        {acc.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </GestureScrollView>
+            </View>
+          )}
 
           {/* Category Chips */}
-          <View style={tw`mb-2.5`}>
-            <Text style={[tw`text-[11px] font-bold mb-1 uppercase tracking-wider`, { color: textMuted }]}>
-              Category
-            </Text>
-            <GestureScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} contentContainerStyle={tw`flex-row gap-2 pr-6`}>
-              {activeCategories.map(cat => {
-                const IconComp = IconMap[cat.icon] || Tag;
-                const isSelected = selectedCategory === cat.name;
-                return (
-                  <TouchableOpacity
-                    key={cat.id}
-                    onPress={() => {
-                      triggerHaptic();
-                      setSelectedCategory(cat.name);
-                    }}
-                    style={[
-                      tw`flex-row items-center border px-3.5 py-2 rounded-full min-h-[42px]`,
-                      isSelected
-                        ? { backgroundColor: cat.color, borderColor: cat.color }
-                        : { backgroundColor: isDark ? '#211F26' : '#f8fafc', borderColor: isDark ? '#334155' : '#e2e8f0' },
-                    ]}
-                  >
-                    {isSelected ? (
-                      <Check size={14} color="#fff" style={tw`mr-1.5`} />
-                    ) : (
-                      <IconComp size={14} color={cat.color} style={tw`mr-1.5`} />
-                    )}
-                    <Text style={[tw`font-bold text-xs`, { color: isSelected ? '#fff' : textSecondary }]}>
-                      {cat.name}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-              <TouchableOpacity
-                onPress={() => {
-                  bottomSheetRef.current?.close();
-                  router.push('/categories');
-                }}
-                style={[
-                  tw`flex-row items-center border border-dashed px-3 py-2 rounded-full min-h-[42px]`,
-                  { borderColor: accentColor, backgroundColor: `${accentColor}12` },
-                ]}
-              >
-                <Plus size={14} color={accentColor} style={tw`mr-1`} />
-                <Text style={[tw`font-bold text-xs`, { color: accentColor }]}>Add</Text>
-              </TouchableOpacity>
-            </GestureScrollView>
-          </View>
+          {!isTransferEdit && (
+            <View style={tw`mb-2.5`}>
+              <Text style={[tw`text-[11px] font-bold mb-1 uppercase tracking-wider`, { color: textMuted }]}>
+                Category
+              </Text>
+              <GestureScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} contentContainerStyle={tw`flex-row gap-2 pr-6`}>
+                {activeCategories.map(cat => {
+                  const IconComp = IconMap[cat.icon] || Tag;
+                  const isSelected = selectedCategory === cat.name;
+                  return (
+                    <TouchableOpacity
+                      key={cat.id}
+                      onPress={() => {
+                        triggerHaptic();
+                        setSelectedCategory(cat.name);
+                      }}
+                      style={[
+                        tw`flex-row items-center border px-3.5 py-2 rounded-full min-h-[42px]`,
+                        isSelected
+                          ? { backgroundColor: cat.color, borderColor: cat.color }
+                          : { backgroundColor: isDark ? '#211F26' : '#f8fafc', borderColor: isDark ? '#334155' : '#e2e8f0' },
+                      ]}
+                    >
+                      {isSelected ? (
+                        <Check size={14} color="#fff" style={tw`mr-1.5`} />
+                      ) : (
+                        <IconComp size={14} color={cat.color} style={tw`mr-1.5`} />
+                      )}
+                      <Text style={[tw`font-bold text-xs`, { color: isSelected ? '#fff' : textSecondary }]}>
+                        {cat.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+                <TouchableOpacity
+                  onPress={() => {
+                    bottomSheetRef.current?.close();
+                    router.push('/categories');
+                  }}
+                  style={[
+                    tw`flex-row items-center border border-dashed px-3 py-2 rounded-full min-h-[42px]`,
+                    { borderColor: accentColor, backgroundColor: `${accentColor}12` },
+                  ]}
+                >
+                  <Plus size={14} color={accentColor} style={tw`mr-1`} />
+                  <Text style={[tw`font-bold text-xs`, { color: accentColor }]}>Add</Text>
+                </TouchableOpacity>
+              </GestureScrollView>
+            </View>
+          )}
 
           {/* Note Input */}
           <TextInput
@@ -703,13 +830,20 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
           <ReceiptBreakdownList
             items={breakdownItems}
             onUpdateItems={handleUpdateBreakdownItems}
-            billTotal={scannedBillTotal !== undefined ? scannedBillTotal : derivedBreakdownTotal}
+            billTotal={evaluateMath(amount) > 0 ? evaluateMath(amount) : derivedBreakdownTotal}
+            sourceEngine={scanMeta?.sourceEngine}
+            filteredLinesCount={scanMeta?.filteredLinesCount}
+            rawText={scanMeta?.rawText}
+            onUseItemsSum={(sum) => {
+              setScannedBillTotal(sum);
+              setAmount(sum.toFixed(2));
+            }}
           />
 
           {/* Keypad & Save */}
           {!isKeyboardVisible ? (
             <View style={tw`mt-auto gap-2`}>
-              {[
+              {(breakdownItems.length === 0 || showKeypadWithBreakdown) && [
                 ['1', '2', '3', '+'],
                 ['4', '5', '6', '-'],
                 ['7', '8', '9', 'del'],
@@ -774,23 +908,29 @@ export const TransactionBottomSheet = forwardRef<TransactionBottomSheetRef, Prop
               </TouchableOpacity>
             </View>
           )}
+            </>
+          )}
 
         </BottomSheetScrollView>
       </BottomSheet>
 
       {/* Interactive Calendar Date Picker Modal */}
-      <Modal visible={showDatePicker} transparent animationType="fade">
-        <View style={tw`flex-1 bg-black/50 items-center justify-center p-6`}>
-          {renderCalendar(false)}
-        </View>
-      </Modal>
+      {showDatePicker && (
+        <Modal visible transparent animationType="fade">
+          <View style={tw`flex-1 bg-black/50 items-center justify-center p-6`}>
+            {renderCalendar(false)}
+          </View>
+        </Modal>
+      )}
 
       {/* Interactive Loan Due Date Modal */}
-      <Modal visible={showDueDatePicker} transparent animationType="fade">
-        <View style={tw`flex-1 bg-black/50 items-center justify-center p-6`}>
-          {renderCalendar(true)}
-        </View>
-      </Modal>
+      {showDueDatePicker && (
+        <Modal visible transparent animationType="fade">
+          <View style={tw`flex-1 bg-black/50 items-center justify-center p-6`}>
+            {renderCalendar(true)}
+          </View>
+        </Modal>
+      )}
 
       {/* Offline Receipt Camera & OCR Scanner Modal */}
       <ReceiptCameraScanner

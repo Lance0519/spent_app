@@ -9,17 +9,26 @@ interface Props {
   items: ReceiptItem[];
   onUpdateItems: (items: ReceiptItem[]) => void;
   billTotal?: number;
+  sourceEngine?: 'ocr-space' | 'ml-kit' | 'web-ocr' | 'demo';
+  filteredLinesCount?: number;
+  rawText?: string;
+  onUseItemsSum?: (sum: number) => void;
 }
 
 export const ReceiptBreakdownList: React.FC<Props> = ({
   items,
   onUpdateItems,
   billTotal,
+  sourceEngine,
+  filteredLinesCount,
+  rawText,
+  onUseItemsSum,
 }) => {
   const { accentColor, textPrimary, textSecondary, textMuted, textOnAccent, currencySymbol } = useTheme();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDesc, setEditDesc] = useState('');
   const [editPrice, setEditPrice] = useState('');
+  const [showRawOcr, setShowRawOcr] = useState(false);
 
   // Single Source of Truth: Dynamically derive total price using reduce
   const itemsTotal = useMemo(() => {
@@ -78,6 +87,28 @@ export const ReceiptBreakdownList: React.FC<Props> = ({
     handleStartEdit(newItem);
   };
 
+  const handleAddAdjustment = () => {
+    const diff = Number((targetTotal - itemsTotal).toFixed(2));
+    if (Math.abs(diff) < 0.01) return;
+    const adjItem: ReceiptItem = {
+      id: `adj_${Date.now()}`,
+      description: 'Tax / Rounding / Adjustment',
+      price: diff,
+    };
+    onUpdateItems([...items, adjItem]);
+  };
+
+  const engineLabel =
+    sourceEngine === 'ocr-space'
+      ? 'OCR.space (Free)'
+      : sourceEngine === 'ml-kit'
+      ? 'On-Device OCR'
+      : sourceEngine === 'web-ocr'
+      ? 'Local Web OCR'
+      : sourceEngine === 'demo'
+      ? 'Sample'
+      : null;
+
   if (items.length === 0) {
     return null;
   }
@@ -86,13 +117,25 @@ export const ReceiptBreakdownList: React.FC<Props> = ({
     <View style={tw`mt-4 mb-4 bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-4 border border-slate-200 dark:border-slate-800`}>
       {/* Header */}
       <View style={tw`flex-row items-center justify-between mb-3 pb-2.5 border-b border-slate-200 dark:border-slate-800`}>
-        <View style={tw`flex-row items-center`}>
+        <View style={tw`flex-row items-center flex-1 mr-2`}>
           <View style={[tw`w-7 h-7 rounded-full items-center justify-center mr-2`, { backgroundColor: `${accentColor}20` }]}>
             <ShoppingBag size={14} color={accentColor} />
           </View>
-          <Text style={[tw`text-sm font-black`, { color: textPrimary }]}>
-            Itemized Breakdown ({items.length})
-          </Text>
+          <View style={tw`flex-1`}>
+            <Text style={[tw`text-sm font-black`, { color: textPrimary }]}>
+              Itemized Breakdown ({items.length})
+            </Text>
+            {(engineLabel || (filteredLinesCount ?? 0) > 0) && (
+              <Text style={[tw`text-[10px] font-semibold`, { color: textMuted }]}>
+                {[
+                  engineLabel,
+                  (filteredLinesCount ?? 0) > 0 ? `${filteredLinesCount} noise lines filtered` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' • ')}
+              </Text>
+            )}
+          </View>
         </View>
 
         <TouchableOpacity 
@@ -196,25 +239,62 @@ export const ReceiptBreakdownList: React.FC<Props> = ({
       </View>
 
       {/* Comparison & Real-Time Total Footer */}
-      <View style={tw`mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 flex-row items-center justify-between`}>
+      <View style={tw`mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 flex-row items-center justify-between flex-wrap gap-2`}>
         <View>
           <Text style={[tw`text-[11px] font-semibold`, { color: textMuted }]}>
             Breakdown Total: <Text style={[tw`font-bold`, { color: textPrimary }]}>{itemsTotal < 0 ? `-${currencySymbol}${Math.abs(itemsTotal).toFixed(2)}` : `${currencySymbol}${itemsTotal.toFixed(2)}`}</Text>
           </Text>
         </View>
 
-        <View style={[
-          tw`px-2 py-0.5 rounded-md`,
-          isSumMatching ? tw`bg-emerald-50 dark:bg-emerald-500/10` : tw`bg-amber-50 dark:bg-amber-500/10`
-        ]}>
-          <Text style={[
-            tw`text-[11px] font-bold`,
-            isSumMatching ? tw`text-emerald-600 dark:text-emerald-400` : tw`text-amber-600 dark:text-amber-400`
+        <View style={tw`flex-row items-center gap-1.5 flex-wrap`}>
+          {!isSumMatching && (
+            <>
+              <TouchableOpacity
+                onPress={handleAddAdjustment}
+                style={[tw`px-2 py-1 rounded-md border`, { borderColor: accentColor, backgroundColor: `${accentColor}15` }]}
+              >
+                <Text style={[tw`text-[10px] font-bold`, { color: accentColor }]}>Add Adjustment</Text>
+              </TouchableOpacity>
+              {onUseItemsSum && (
+                <TouchableOpacity
+                  onPress={() => onUseItemsSum(Number(itemsTotal.toFixed(2)))}
+                  style={tw`px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#2B2930]`}
+                >
+                  <Text style={[tw`text-[10px] font-bold`, { color: textSecondary }]}>Use Items Sum</Text>
+                </TouchableOpacity>
+              )}
+            </>
+          )}
+          <View style={[
+            tw`px-2 py-0.5 rounded-md`,
+            isSumMatching ? tw`bg-emerald-50 dark:bg-emerald-500/10` : tw`bg-amber-50 dark:bg-amber-500/10`
           ]}>
-            {isSumMatching ? 'Live Total Synced' : `Diff: ${currencySymbol}${Math.abs(itemsTotal - targetTotal).toFixed(2)}`}
-          </Text>
+            <Text style={[
+              tw`text-[11px] font-bold`,
+              isSumMatching ? tw`text-emerald-600 dark:text-emerald-400` : tw`text-amber-600 dark:text-amber-400`
+            ]}>
+              {isSumMatching ? 'Live Total Synced' : `Diff: ${currencySymbol}${Math.abs(itemsTotal - targetTotal).toFixed(2)}`}
+            </Text>
+          </View>
         </View>
       </View>
+
+      {Boolean(rawText) && (
+        <View style={tw`mt-2 pt-2 border-t border-slate-200/70 dark:border-slate-800/70`}>
+          <TouchableOpacity onPress={() => setShowRawOcr(prev => !prev)} style={tw`py-1`}>
+            <Text style={[tw`text-[11px] font-bold`, { color: accentColor }]}>
+              {showRawOcr ? 'Hide Raw OCR Text' : 'View Raw OCR Text'}
+            </Text>
+          </TouchableOpacity>
+          {showRawOcr && (
+            <View style={tw`mt-1.5 p-2.5 rounded-xl bg-white dark:bg-[#141218] border border-slate-200 dark:border-slate-800`}>
+              <Text style={[tw`text-[11px] leading-4`, { color: textSecondary }]} selectable>
+                {rawText}
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
     </View>
   );
 };

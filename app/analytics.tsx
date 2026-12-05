@@ -12,15 +12,17 @@ import {
   PieChart as PieIcon, 
   BarChart3, 
   Tag, 
-  Calendar, 
-  ArrowDownRight,
-  Sparkles
+  Calendar,
+  Sparkles,
+  Eye,
+  EyeOff
 } from 'lucide-react-native';
 import tw, { useAppColorScheme } from 'twrnc';
-import { getDB, getCategories, Category, getUserProfile } from '../db/database';
+import { FinanceService, Category } from '../services/FinanceService';
 import { PieChart, BarChart } from 'react-native-gifted-charts';
 import { useTheme } from '../context/ThemeContext';
 import { IconMap } from '../utils/Icons';
+import { parseLocalDate, getMonthPrefix } from '../utils/dates';
 
 type Transaction = {
   id: number;
@@ -33,40 +35,28 @@ type Transaction = {
   due_date?: string | null;
 };
 
-const CURRENCY_SYMBOLS: Record<string, string> = {
-  PHP: '₱',
-  USD: '$',
-  EUR: '€',
-  GBP: '£',
-  JPY: '¥',
-  CAD: 'CA$',
-  AUD: 'AU$',
-  SGD: 'SG$',
-};
-
 export default function AnalyticsScreen() {
   const router = useRouter();
   const [colorScheme] = useAppColorScheme(tw);
   const isDark = colorScheme === 'dark';
-  const { accentColor, palette, textPrimary, textSecondary, textMuted, textOnAccent } = useTheme();
+  const { accentColor, textPrimary, textSecondary, textMuted, textOnAccent, currencySymbol, formatCurrency } = useTheme();
 
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [categories, setCategories] = useState<Category[]>([]);
   const [allTransactions, setAllTransactions] = useState<Transaction[]>([]);
-  const [currencySymbol, setCurrencySymbol] = useState<string>('₱');
+  const [hideBalances, setHideBalances] = useState<boolean>(false);
 
   // Reload data on focus
   useFocusEffect(
     useCallback(() => {
       try {
-        const db = getDB();
-        const cats = getCategories();
+        const cats = FinanceService.getCategories();
         setCategories(cats);
 
-        const profile = getUserProfile();
-        setCurrencySymbol(CURRENCY_SYMBOLS[profile.currency] || '₱');
+        const profile = FinanceService.getUserProfile();
+        setHideBalances(profile.hide_balance_default === 1);
 
-        const txs = db.getAllSync<Transaction>('SELECT * FROM transactions ORDER BY date DESC');
+        const txs = FinanceService.getTransactions() as Transaction[];
         setAllTransactions(txs || []);
       } catch (e) {
         console.warn('Failed to load analytics data:', e);
@@ -87,27 +77,32 @@ export default function AnalyticsScreen() {
     return selectedDate.toLocaleString('default', { month: 'long', year: 'numeric' });
   }, [selectedDate]);
 
+  const categoryMap = useMemo(
+    () => new Map(categories.map(c => [c.name.toLowerCase(), c])),
+    [categories]
+  );
+
   // Filter transactions for the active selected month
   const currentMonthTransactions = useMemo(() => {
     const targetMonth = selectedDate.getMonth();
     const targetYear = selectedDate.getFullYear();
 
     return allTransactions.filter(tx => {
-      const d = new Date(tx.date);
+      const d = parseLocalDate(tx.date);
       return d.getMonth() === targetMonth && d.getFullYear() === targetYear;
     });
   }, [allTransactions, selectedDate]);
 
-  // Top Summary Totals (Income, Expenses, Net Savings)
+  // Top Summary Totals (Income, Expenses, Net Savings — excludes loans & transfers)
   const summaryTotals = useMemo(() => {
     let income = 0;
     let expense = 0;
 
     currentMonthTransactions.forEach(tx => {
       const amt = Math.abs(tx.amount);
-      if (tx.type === 'income' || (tx.type === 'loan' && tx.amount > 0)) {
+      if (tx.type === 'income') {
         income += amt;
-      } else if (tx.type === 'expense' || (tx.type === 'loan' && tx.amount < 0)) {
+      } else if (tx.type === 'expense') {
         expense += amt;
       }
     });
@@ -122,7 +117,7 @@ export default function AnalyticsScreen() {
     let totalSpent = 0;
 
     currentMonthTransactions.forEach(tx => {
-      if (tx.type === 'expense' || (tx.type === 'loan' && tx.amount < 0)) {
+      if (tx.type === 'expense') {
         const amt = Math.abs(tx.amount);
         totalSpent += amt;
         categoryTotals[tx.category] = (categoryTotals[tx.category] || 0) + amt;
@@ -132,7 +127,7 @@ export default function AnalyticsScreen() {
     const list = Object.keys(categoryTotals).map(catName => {
       const amt = categoryTotals[catName];
       const percentage = totalSpent > 0 ? (amt / totalSpent) * 100 : 0;
-      const catObj = categories.find(c => c.name.toLowerCase() === catName.toLowerCase());
+      const catObj = categoryMap.get(catName.toLowerCase());
       const color = catObj ? catObj.color : '#f43f5e';
       const icon = catObj ? catObj.icon : 'tag';
 
@@ -155,42 +150,45 @@ export default function AnalyticsScreen() {
     }));
 
     return { list, pieData, totalSpent };
-  }, [currentMonthTransactions, categories]);
+  }, [currentMonthTransactions, categoryMap]);
 
-  // 6-Month Income vs. Expense Comparison Bar Chart
+  // 6-Month Income vs. Expense Comparison Bar Chart (single-pass O(N) bucketing)
   const sixMonthComparison = useMemo(() => {
     const barData: any[] = [];
     let highestValue = 500;
 
-    // Generate last 6 months ending at selectedDate
+    const targetMonths: { prefix: string; label: string }[] = [];
+    const monthBuckets = new Map<string, { income: number; expense: number }>();
+
     for (let i = 5; i >= 0; i--) {
       const d = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - i, 1);
-      const m = d.getMonth();
-      const y = d.getFullYear();
-      const monthLabel = d.toLocaleString('default', { month: 'short' });
-
-      let monthIncome = 0;
-      let monthExpense = 0;
-
-      allTransactions.forEach(tx => {
-        const txDate = new Date(tx.date);
-        if (txDate.getMonth() === m && txDate.getFullYear() === y) {
-          const amt = Math.abs(tx.amount);
-          if (tx.type === 'income' || (tx.type === 'loan' && tx.amount > 0)) {
-            monthIncome += amt;
-          } else if (tx.type === 'expense' || (tx.type === 'loan' && tx.amount < 0)) {
-            monthExpense += amt;
-          }
-        }
+      const prefix = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      targetMonths.push({
+        prefix,
+        label: d.toLocaleString('default', { month: 'short' }),
       });
+      monthBuckets.set(prefix, { income: 0, expense: 0 });
+    }
 
-      if (monthIncome > highestValue) highestValue = monthIncome;
-      if (monthExpense > highestValue) highestValue = monthExpense;
+    for (const tx of allTransactions) {
+      if (tx.type !== 'income' && tx.type !== 'expense') continue;
+      const bucket = monthBuckets.get(getMonthPrefix(tx.date));
+      if (!bucket) continue;
+      const amt = Math.abs(tx.amount);
+      if (tx.type === 'income') bucket.income += amt;
+      else bucket.expense += amt;
+    }
+
+    for (let i = 0; i < targetMonths.length; i++) {
+      const { prefix, label } = targetMonths[i];
+      const bucket = monthBuckets.get(prefix) || { income: 0, expense: 0 };
+      if (bucket.income > highestValue) highestValue = bucket.income;
+      if (bucket.expense > highestValue) highestValue = bucket.expense;
 
       // Paired bars: Income (Emerald) & Expense (Rose)
       barData.push({
-        value: monthIncome,
-        label: monthLabel,
+        value: bucket.income,
+        label,
         spacing: 2,
         labelWidth: 26,
         frontColor: '#10b981',
@@ -204,8 +202,8 @@ export default function AnalyticsScreen() {
       });
 
       barData.push({
-        value: monthExpense,
-        spacing: i === 0 ? 6 : 14,
+        value: bucket.expense,
+        spacing: i === targetMonths.length - 1 ? 6 : 14,
         frontColor: '#f43f5e',
       });
     }
@@ -221,7 +219,7 @@ export default function AnalyticsScreen() {
   // Top 3 Biggest Spends This Month
   const topSpends = useMemo(() => {
     return currentMonthTransactions
-      .filter(tx => tx.type === 'expense' || (tx.type === 'loan' && tx.amount < 0))
+      .filter(tx => tx.type === 'expense')
       .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
       .slice(0, 3);
   }, [currentMonthTransactions]);
@@ -238,13 +236,19 @@ export default function AnalyticsScreen() {
           <ArrowLeft color={textSecondary} size={20} />
         </TouchableOpacity>
         <Text style={[tw`text-xl font-black`, { color: textPrimary }]}>Visual Analytics</Text>
-        <View style={tw`w-10 h-10`} />
+        <TouchableOpacity
+          onPress={() => setHideBalances(prev => !prev)}
+          style={tw`w-10 h-10 bg-[#F3EDF7] dark:bg-[#211F26] rounded-full items-center justify-center`}
+          accessibilityLabel={hideBalances ? 'Show amounts' : 'Hide amounts'}
+        >
+          {hideBalances ? <EyeOff color={textSecondary} size={18} /> : <Eye color={textSecondary} size={18} />}
+        </TouchableOpacity>
       </View>
 
       <ScrollView showsVerticalScrollIndicator={false} style={tw`flex-1 px-5 pt-4`} contentContainerStyle={tw`pb-12`}>
         
         {/* Month Selector Bar */}
-        <View style={tw`flex-row items-center justify-between bg-[#F4EFF4] dark:bg-[#49454F] p-2 rounded-2xl mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`flex-row items-center justify-between bg-[#F4EFF4] dark:bg-[#1D1B22] p-2 rounded-2xl mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           <TouchableOpacity 
             onPress={handlePrevMonth}
             style={tw`w-10 h-10 bg-[#F3EDF7] dark:bg-[#211F26] rounded-xl items-center justify-center`}
@@ -271,32 +275,32 @@ export default function AnalyticsScreen() {
         <View style={tw`flex-row gap-2 mb-5`}>
           
           {/* Income Card */}
-          <View style={tw`flex-1 bg-[#F4EFF4] dark:bg-[#49454F] p-3 rounded-2xl border border-slate-100 dark:border-slate-800`}>
+          <View style={tw`flex-1 bg-[#F4EFF4] dark:bg-[#1D1B22] p-3 rounded-2xl border border-slate-200/80 dark:border-white/[0.08]`}>
             <View style={tw`w-7 h-7 rounded-full bg-emerald-50 dark:bg-emerald-500/10 items-center justify-center mb-1.5`}>
               <TrendingUp size={15} color="#10b981" />
             </View>
             <Text style={[tw`text-[10px] font-bold uppercase tracking-wider`, { color: textMuted }]}>Income</Text>
             <Text 
-              style={tw`text-base font-black text-emerald-600 dark:text-emerald-400 mt-0.5`} 
+              style={[tw`text-base font-black text-emerald-600 dark:text-emerald-400 mt-0.5`, { fontVariant: ['tabular-nums'] }]} 
               numberOfLines={1}
               adjustsFontSizeToFit
             >
-              {currencySymbol}{summaryTotals.income.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+              {hideBalances ? '••••••' : formatCurrency(summaryTotals.income, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
             </Text>
           </View>
 
           {/* Expenses Card */}
-          <View style={tw`flex-1 bg-[#F4EFF4] dark:bg-[#49454F] p-3 rounded-2xl border border-slate-100 dark:border-slate-800`}>
+          <View style={tw`flex-1 bg-[#F4EFF4] dark:bg-[#1D1B22] p-3 rounded-2xl border border-slate-200/80 dark:border-white/[0.08]`}>
             <View style={tw`w-7 h-7 rounded-full bg-rose-50 dark:bg-rose-500/10 items-center justify-center mb-1.5`}>
               <TrendingDown size={15} color="#f43f5e" />
             </View>
             <Text style={[tw`text-[10px] font-bold uppercase tracking-wider`, { color: textMuted }]}>Expenses</Text>
             <Text 
-              style={tw`text-base font-black text-rose-600 dark:text-rose-400 mt-0.5`} 
+              style={[tw`text-base font-black text-rose-600 dark:text-rose-400 mt-0.5`, { fontVariant: ['tabular-nums'] }]} 
               numberOfLines={1}
               adjustsFontSizeToFit
             >
-              {currencySymbol}{summaryTotals.expense.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+              {hideBalances ? '••••••' : formatCurrency(summaryTotals.expense, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
             </Text>
           </View>
 
@@ -304,7 +308,7 @@ export default function AnalyticsScreen() {
           <View style={[
             tw`flex-1 p-3 rounded-2xl border`,
             summaryTotals.netSavings >= 0 
-              ? tw`bg-[#F4EFF4] dark:bg-[#49454F] border-slate-100 dark:border-slate-800`
+              ? tw`bg-[#F4EFF4] dark:bg-[#1D1B22] border-slate-200/80 dark:border-white/[0.08]`
               : tw`bg-rose-50/50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/20`
           ]}>
             <View style={tw`w-7 h-7 rounded-full bg-blue-50 dark:bg-blue-500/10 items-center justify-center mb-1.5`}>
@@ -314,18 +318,19 @@ export default function AnalyticsScreen() {
             <Text 
               style={[
                 tw`text-base font-black mt-0.5`,
-                summaryTotals.netSavings >= 0 ? { color: textPrimary } : tw`text-rose-600 dark:text-rose-400`
+                summaryTotals.netSavings >= 0 ? { color: textPrimary } : tw`text-rose-600 dark:text-rose-400`,
+                { fontVariant: ['tabular-nums'] },
               ]} 
               numberOfLines={1}
               adjustsFontSizeToFit
             >
-              {summaryTotals.netSavings < 0 ? '-' : ''}{currencySymbol}{Math.abs(summaryTotals.netSavings).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+              {hideBalances ? '••••••' : formatCurrency(summaryTotals.netSavings, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
             </Text>
           </View>
         </View>
 
         {/* SECTION 1: Category Expense Breakdown (Donut Chart & Legend) */}
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#49454F] rounded-3xl p-5 mb-6 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-3xl p-5 mb-6 border border-slate-200/80 dark:border-white/[0.08]`}>
           <View style={tw`flex-row items-center justify-between mb-4`}>
             <View style={tw`flex-row items-center flex-1 mr-2`}>
               <View style={[tw`w-8 h-8 rounded-full items-center justify-center mr-2.5`, { backgroundColor: `${accentColor}15` }]}>
@@ -351,11 +356,11 @@ export default function AnalyticsScreen() {
                   showText
                   radius={110}
                   innerRadius={70}
-                  innerCircleColor={isDark ? '#49454F' : '#F4EFF4'}
+                  innerCircleColor={isDark ? '#1D1B22' : '#F4EFF4'}
                   centerLabelComponent={() => (
                     <View style={tw`items-center justify-center`}>
-                      <Text style={[tw`text-xl font-black`, { color: textPrimary }]}>
-                        {currencySymbol}{expenseBreakdown.totalSpent.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                      <Text style={[tw`text-xl font-black`, { color: textPrimary, fontVariant: ['tabular-nums'] }]}>
+                        {hideBalances ? '••••••' : formatCurrency(expenseBreakdown.totalSpent, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
                       </Text>
                       <Text style={[tw`text-[10px] font-bold uppercase tracking-wider mt-0.5`, { color: textMuted }]}>
                         Total Spent
@@ -380,8 +385,8 @@ export default function AnalyticsScreen() {
                           <Text style={[tw`text-[11px] font-semibold`, { color: textMuted }]}>{item.percentage.toFixed(1)}% of expenses</Text>
                         </View>
                       </View>
-                      <Text style={[tw`text-sm font-black`, { color: textPrimary }]}>
-                        {currencySymbol}{item.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      <Text style={[tw`text-sm font-black`, { color: textPrimary, fontVariant: ['tabular-nums'] }]}>
+                        {hideBalances ? '••••••' : formatCurrency(item.amount)}
                       </Text>
                     </View>
                   );
@@ -392,7 +397,7 @@ export default function AnalyticsScreen() {
         </View>
 
         {/* SECTION 2: 6-Month Income vs. Expense (Bar Chart) */}
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#49454F] rounded-3xl p-4 mb-6 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-3xl p-4 mb-6 border border-slate-200/80 dark:border-white/[0.08]`}>
           {/* Card Header: Title & Subtitle stacked cleanly */}
           <View style={tw`mb-2`}>
             <View style={tw`flex-row items-center`}>
@@ -447,7 +452,7 @@ export default function AnalyticsScreen() {
         </View>
 
         {/* SECTION 3: Top 3 Biggest Spends */}
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#49454F] rounded-3xl p-4 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-3xl p-4 border border-slate-200/80 dark:border-white/[0.08]`}>
           <View style={tw`flex-row items-center justify-between mb-4`}>
             <View style={tw`flex-row items-center flex-1 mr-2`}>
               <View style={[tw`w-8 h-8 rounded-full items-center justify-center mr-2.5`, { backgroundColor: `${accentColor}15` }]}>
@@ -462,14 +467,14 @@ export default function AnalyticsScreen() {
             <Text style={[tw`text-center text-xs py-4`, { color: textMuted }]}>No expense transactions recorded</Text>
           ) : (
             topSpends.map((tx, index) => {
-              const catObj = categories.find(c => c.name.toLowerCase() === tx.category.toLowerCase());
+              const catObj = categoryMap.get((tx.category || '').toLowerCase());
               const IconComponent = catObj ? (IconMap[catObj.icon] || Tag) : Tag;
               const catColor = catObj ? catObj.color : '#f43f5e';
 
               return (
                 <View 
                   key={tx.id} 
-                  style={tw`flex-row items-center justify-between p-3 bg-[#F3EDF7] dark:bg-[#211F26] rounded-2xl mb-2.5 border border-slate-100 dark:border-slate-800`}
+                  style={tw`flex-row items-center justify-between p-3 bg-[#F3EDF7] dark:bg-[#211F26] rounded-2xl mb-2.5 border border-slate-100 dark:border-white/[0.06]`}
                 >
                   <View style={tw`flex-row items-center flex-1 mr-2`}>
                     {/* Rank Pill */}
@@ -488,8 +493,8 @@ export default function AnalyticsScreen() {
                     </View>
                   </View>
 
-                  <Text style={tw`text-sm font-black text-rose-600 dark:text-rose-400`}>
-                    -{currencySymbol}{Math.abs(tx.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                  <Text style={[tw`text-sm font-black text-rose-600 dark:text-rose-400`, { fontVariant: ['tabular-nums'] }]}>
+                    {hideBalances ? '••••••' : `-${formatCurrency(Math.abs(tx.amount))}`}
                   </Text>
                 </View>
               );

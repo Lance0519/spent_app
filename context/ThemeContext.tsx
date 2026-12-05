@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import tw, { useAppColorScheme } from 'twrnc';
-import { getAccentColorFromDB, setAccentColorInDB, getUserProfile, updateUserProfile } from '../db/database';
+import { getAccentColorFromDB, setAccentColorInDB, getUserProfile, updateUserProfile, updateThemeMode } from '../db/database';
 
 export type AccentPaletteKey = 'emerald' | 'indigo' | 'amber' | 'cyan' | 'rose';
 
@@ -111,35 +111,45 @@ export const CustomThemeProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (prof.currency) {
         setCurrencyState(prof.currency);
       }
+      if (prof.theme_mode === 'light' || prof.theme_mode === 'dark') {
+        setColorScheme(prof.theme_mode);
+      }
     } catch (e) {
       console.warn('Failed to load theme settings:', e);
     }
   }, []);
 
-  const setAccentColor = (key: AccentPaletteKey) => {
+  const setAccentColor = useCallback((key: AccentPaletteKey) => {
     if (!ACCENT_PALETTES[key]) return;
     setAccentState(key);
     setAccentColorInDB(key);
-  };
+  }, []);
 
-  const setCurrency = (code: string) => {
+  const setCurrency = useCallback((code: string) => {
     setCurrencyState(code);
     try {
       updateUserProfile(undefined, undefined, code);
     } catch (e) {
       console.warn('Failed to save currency to DB:', e);
     }
-  };
+  }, []);
 
-  const toggleDarkMode = () => {
+  const persistedSetColorScheme = useCallback((scheme: 'light' | 'dark') => {
+    setColorScheme(scheme);
+    updateThemeMode(scheme);
+  }, [setColorScheme]);
+
+  const toggleDarkMode = useCallback(() => {
+    const nextScheme: 'light' | 'dark' = isDark ? 'light' : 'dark';
     toggleColorScheme();
-  };
+    updateThemeMode(nextScheme);
+  }, [isDark, toggleColorScheme]);
 
   const activePalette = ACCENT_PALETTES[accentKey] || ACCENT_PALETTES.emerald;
   const accentColor = isDark ? activePalette.dark : activePalette.light;
   const currencySymbol = CURRENCY_SYMBOLS[currency] || '₱';
 
-  const formatCurrency = (
+  const formatCurrency = useCallback((
     amount: number,
     options?: { showSign?: boolean; minimumFractionDigits?: number; maximumFractionDigits?: number }
   ) => {
@@ -152,7 +162,7 @@ export const CustomThemeProvider: React.FC<{ children: React.ReactNode }> = ({ c
     });
     const sign = options?.showSign ? (isNegative ? '-' : '+') : (isNegative ? '-' : '');
     return `${sign}${currencySymbol}${absFormatted}`;
-  };
+  }, [currencySymbol]);
 
   // Semantic dynamic text tokens based on current mode (isDark)
   const textPrimary = isDark ? '#FFFFFF' : '#18181B';
@@ -160,24 +170,42 @@ export const CustomThemeProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const textMuted = isDark ? '#71717A' : '#A1A1AA';
   const textOnAccent = getContrastTextColor(accentColor);
 
+  const contextValue = useMemo(() => ({
+    accentKey,
+    accentColor,
+    palette: activePalette,
+    isDark,
+    currency,
+    currencySymbol,
+    formatCurrency,
+    setCurrency,
+    textPrimary,
+    textSecondary,
+    textMuted,
+    textOnAccent,
+    setAccentColor,
+    toggleDarkMode,
+    setColorScheme: persistedSetColorScheme,
+  }), [
+    accentKey,
+    accentColor,
+    activePalette,
+    isDark,
+    currency,
+    currencySymbol,
+    formatCurrency,
+    setCurrency,
+    textPrimary,
+    textSecondary,
+    textMuted,
+    textOnAccent,
+    setAccentColor,
+    toggleDarkMode,
+    persistedSetColorScheme,
+  ]);
+
   return (
-    <ThemeContext.Provider value={{ 
-      accentKey, 
-      accentColor, 
-      palette: activePalette, 
-      isDark,
-      currency,
-      currencySymbol,
-      formatCurrency,
-      setCurrency,
-      textPrimary,
-      textSecondary,
-      textMuted,
-      textOnAccent,
-      setAccentColor, 
-      toggleDarkMode,
-      setColorScheme
-    }}>
+    <ThemeContext.Provider value={contextValue}>
       {children}
     </ThemeContext.Provider>
   );

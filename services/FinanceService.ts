@@ -14,7 +14,9 @@ import {
   updateTransaction,
   deleteTransaction,
   getSplitTransactions,
+  getLearnedCategoryForMerchant,
   getMonthlySummary,
+  getMonthlyCategoryExpenses,
   getBudgets,
   saveBudget,
   updateBudget,
@@ -31,6 +33,12 @@ import {
   getUserProfile,
   updateUserProfile,
   updateBiometricsEnabled,
+  updateThemeMode,
+  updateDailyReminderEnabled,
+  getGeminiApiKey,
+  updateGeminiApiKey,
+  getOcrSpaceApiKey,
+  updateOcrSpaceApiKey,
   getSessionStatus,
   startUserSession,
   terminateUserSession,
@@ -38,13 +46,13 @@ import {
   exportBackupJSON,
   importBackupJSON,
   exportTransactionsCSV,
-  Account,
-  Category,
-  Budget,
-  Goal,
-  Reminder,
-  UserProfile,
-  MonthlySummary
+  type Account,
+  type Category,
+  type Budget,
+  type Goal,
+  type Reminder,
+  type UserProfile,
+  type MonthlySummary
 } from '../db/database';
 
 export const FinanceService = {
@@ -63,7 +71,7 @@ export const FinanceService = {
   seedDefaultCategories,
 
   // Transactions
-  getTransactions: (options?: { limit?: number; type?: string; category?: string; search?: string }) => {
+  getTransactions: (options?: { limit?: number; offset?: number; type?: string; category?: string; search?: string }) => {
     const db = getDB();
     let query = 'SELECT * FROM transactions WHERE 1=1';
     const params: any[] = [];
@@ -82,8 +90,13 @@ export const FinanceService = {
     }
 
     query += ' ORDER BY date DESC';
-    if (options?.limit) {
-      query += ` LIMIT ${options.limit}`;
+    if (options?.limit !== undefined) {
+      query += ' LIMIT ?';
+      params.push(Math.max(0, Math.floor(options.limit)));
+      if (options?.offset && options.offset > 0) {
+        query += ' OFFSET ?';
+        params.push(Math.floor(options.offset));
+      }
     }
 
     return db.getAllSync(query, params) as any[];
@@ -92,7 +105,9 @@ export const FinanceService = {
   updateTransaction,
   deleteTransaction,
   getSplitTransactions,
+  getLearnedCategoryForMerchant,
   getMonthlySummary,
+  getMonthlyCategoryExpenses,
 
   // Budgets
   getBudgets,
@@ -117,6 +132,12 @@ export const FinanceService = {
   getUserProfile,
   updateUserProfile,
   updateBiometricsEnabled,
+  updateThemeMode,
+  updateDailyReminderEnabled,
+  getGeminiApiKey,
+  updateGeminiApiKey,
+  getOcrSpaceApiKey,
+  updateOcrSpaceApiKey,
   getSessionStatus,
   startUserSession,
   terminateUserSession,

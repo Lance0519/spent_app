@@ -35,12 +35,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isAuthenticating = useRef(false);
 
   const checkInitialAuth = useCallback(async () => {
+    let shouldFailClosed = false;
     try {
       const status = FinanceService.getSessionStatus();
       setIsLoggedIn(status.isLoggedIn);
 
       const profile = FinanceService.getUserProfile();
-      if (profile.biometrics_enabled === 1 && status.isLoggedIn) {
+      shouldFailClosed = profile.biometrics_enabled === 1 && status.isLoggedIn;
+
+      if (shouldFailClosed) {
         // Enforce lock state immediately
         setIsLocked(true);
 
@@ -61,12 +64,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               if (res.success) {
                 setIsLocked(false);
               } else {
-                // Keep locked on cancellation or failure
                 setIsLocked(true);
               }
             } catch (authErr) {
               console.warn('Initial biometric prompt error:', authErr);
-              // CRITICAL: keep locked on error (e.g. temporary focus loss), do NOT unlock
               setIsLocked(true);
             } finally {
               setTimeout(() => {
@@ -75,7 +76,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
           }
         } else {
-          // Device does not support or have enrolled biometrics
           setIsLocked(false);
         }
       } else {
@@ -83,7 +83,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     } catch (e) {
       console.warn('checkInitialAuth exception:', e);
-      setIsLocked(false);
+      // Fail closed if biometrics might be enabled or profile check threw
+      setIsLocked(shouldFailClosed);
     } finally {
       setAuthChecked(true);
     }
@@ -93,9 +94,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     checkInitialAuth();
   }, [checkInitialAuth]);
 
-  // Listen to AppState transitions (background -> active re-lock)
+  // Listen to AppState transitions (lock on background/inactive, re-auth on active)
   useEffect(() => {
     const subscription = AppState.addEventListener('change', async (nextAppState: AppStateStatus) => {
+      if (nextAppState.match(/inactive|background/) && !isAuthenticating.current) {
+        try {
+          const profile = FinanceService.getUserProfile();
+          const status = FinanceService.getSessionStatus();
+          if (profile.biometrics_enabled === 1 && status.isLoggedIn) {
+            setIsLocked(true);
+          }
+        } catch {
+          // Preserve existing lock state
+        }
+      }
+
       // Avoid triggering when the transition was caused by the system biometric modal itself
       if (
         appState.current.match(/inactive|background/) &&

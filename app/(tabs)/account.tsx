@@ -51,6 +51,7 @@ import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
+import Constants from 'expo-constants';
 import { 
   exportBackupJSON, 
   importBackupJSON, 
@@ -58,6 +59,9 @@ import {
   getUserProfile, 
   updateUserProfile, 
   updateBiometricsEnabled,
+  updateDailyReminderEnabled,
+  getOcrSpaceApiKey,
+  updateOcrSpaceApiKey,
   getAccounts,
   addAccount,
   updateAccount,
@@ -85,7 +89,7 @@ const SUPPORTED_CURRENCIES = [
 export default function AccountScreen() {
   const router = useRouter();
   const { lockApp, exitSession } = useAuth();
-  const [colorScheme, toggleColorScheme, setColorScheme] = useAppColorScheme(tw);
+  const [colorScheme] = useAppColorScheme(tw);
   const isDark = colorScheme === 'dark';
   const { 
     accentKey, 
@@ -99,7 +103,8 @@ export default function AccountScreen() {
     currency,
     currencySymbol,
     formatCurrency,
-    setCurrency
+    setCurrency,
+    setColorScheme
   } = useTheme();
 
   // Profile & Preferences State
@@ -109,7 +114,9 @@ export default function AccountScreen() {
     biometrics_enabled: 0,
     accent_color: 'emerald',
     currency: 'PHP',
-    hide_balance_default: 0
+    hide_balance_default: 0,
+    theme_mode: 'system',
+    daily_reminder_enabled: 0
   });
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [editName, setEditName] = useState('');
@@ -123,7 +130,9 @@ export default function AccountScreen() {
   const totalNetWorth = accounts.reduce((sum, acc) => sum + (acc.balance || 0), 0);
 
   // Modals state
-  const [activeModal, setActiveModal] = useState<'accounts' | 'transfer' | 'currency' | 'faq' | null>(null);
+  const [activeModal, setActiveModal] = useState<'accounts' | 'transfer' | 'currency' | 'faq' | 'scanner_ai' | null>(null);
+  const [ocrSpaceApiKey, setOcrSpaceApiKey] = useState('');
+  const [hasOcrKey, setHasOcrKey] = useState(false);
 
   // Add/Edit Account Form State
   const [newAccName, setNewAccName] = useState('');
@@ -145,6 +154,10 @@ export default function AccountScreen() {
       setEditEmail(p.email);
       setBiometricsEnabled(p.biometrics_enabled === 1);
       setShowNetWorth(p.hide_balance_default === 0);
+      setRemindersEnabled(p.daily_reminder_enabled === 1);
+      const savedKey = getOcrSpaceApiKey();
+      setOcrSpaceApiKey(savedKey);
+      setHasOcrKey(Boolean(savedKey || process.env.EXPO_PUBLIC_OCR_SPACE_API_KEY));
 
       const accs = getAccounts();
       setAccounts(accs);
@@ -179,10 +192,8 @@ export default function AccountScreen() {
   // Reminder Toggle
   const toggleReminders = async (val: boolean) => {
     setRemindersEnabled(val);
+    updateDailyReminderEnabled(val);
     await scheduleDailyReminder(val);
-    if (val) {
-      Alert.alert('Reminders Enabled', 'You will be reminded to log your expenses every day at 8:00 PM.');
-    }
   };
 
   // Biometrics Toggle
@@ -201,6 +212,14 @@ export default function AccountScreen() {
         Alert.alert('App Lock Enabled', 'Biometric authentication is now required to open SPENT.');
       }
     } else {
+      const hasHardware = await LocalAuthentication.hasHardwareAsync();
+      const isEnrolled = await LocalAuthentication.isEnrolledAsync();
+      if (hasHardware && isEnrolled) {
+        const auth = await LocalAuthentication.authenticateAsync({ promptMessage: 'Authenticate to disable App Lock' });
+        if (!auth.success) {
+          return;
+        }
+      }
       setBiometricsEnabled(false);
       updateBiometricsEnabled(false);
     }
@@ -208,6 +227,10 @@ export default function AccountScreen() {
 
   // Immediate App Lock
   const handleLockNow = () => {
+    if (!biometricsEnabled) {
+      Alert.alert('Biometric Lock Disabled', 'Enable Biometric App Lock above before locking the app.');
+      return;
+    }
     lockApp();
   };
 
@@ -261,6 +284,7 @@ export default function AccountScreen() {
       Alert.alert('Cannot Delete', 'You must have at least one active account.');
       return;
     }
+    const fallbackAccount = accounts.find(a => a.id !== id);
     Alert.alert(
       'Delete Account',
       `Are you sure you want to delete "${name}"?`,
@@ -270,8 +294,34 @@ export default function AccountScreen() {
           text: 'Delete', 
           style: 'destructive', 
           onPress: () => {
-            deleteAccount(id);
-            reloadData();
+            try {
+              deleteAccount(id);
+              reloadData();
+            } catch {
+              if (!fallbackAccount) {
+                Alert.alert('Cannot Delete', 'No fallback account is available to reassign linked transactions.');
+                return;
+              }
+              Alert.alert(
+                'Account Has Transactions',
+                `"${name}" has existing transactions. Reassign them to "${fallbackAccount.name}" and delete "${name}"?`,
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: `Reassign & Delete`,
+                    style: 'destructive',
+                    onPress: () => {
+                      try {
+                        deleteAccount(id, fallbackAccount.id);
+                        reloadData();
+                      } catch (err) {
+                        Alert.alert('Delete Failed', (err as Error).message);
+                      }
+                    }
+                  }
+                ]
+              );
+            }
           } 
         }
       ]
@@ -304,6 +354,7 @@ export default function AccountScreen() {
 
   // Export CSV
   const handleExportCSV = async () => {
+    const fileUri = (FileSystem.cacheDirectory || FileSystem.documentDirectory || '') + 'spent_transactions.csv';
     try {
       const csvData = exportTransactionsCSV();
 
@@ -321,7 +372,6 @@ export default function AccountScreen() {
         return;
       }
 
-      const fileUri = FileSystem.documentDirectory + 'spent_transactions.csv';
       await FileSystem.writeAsStringAsync(fileUri, csvData, { encoding: FileSystem.EncodingType.UTF8 });
 
       const canShare = await Sharing.isAvailableAsync();
@@ -337,11 +387,18 @@ export default function AccountScreen() {
       }
     } catch (e) {
       Alert.alert('Export Failed', (e as Error).message);
+    } finally {
+      if (Platform.OS !== 'web' && fileUri) {
+        try {
+          await FileSystem.deleteAsync(fileUri, { idempotent: true });
+        } catch {}
+      }
     }
   };
 
   // JSON Export
   const handleExportJSON = async () => {
+    const fileUri = (FileSystem.cacheDirectory || FileSystem.documentDirectory || '') + 'spent_backup.json';
     try {
       const jsonStr = exportBackupJSON();
 
@@ -359,7 +416,6 @@ export default function AccountScreen() {
         return;
       }
 
-      const fileUri = FileSystem.documentDirectory + 'spent_backup.json';
       await FileSystem.writeAsStringAsync(fileUri, jsonStr, { encoding: FileSystem.EncodingType.UTF8 });
       
       const canShare = await Sharing.isAvailableAsync();
@@ -374,6 +430,12 @@ export default function AccountScreen() {
       }
     } catch (e) {
       Alert.alert('Export Failed', (e as Error).message);
+    } finally {
+      if (Platform.OS !== 'web' && fileUri) {
+        try {
+          await FileSystem.deleteAsync(fileUri, { idempotent: true });
+        } catch {}
+      }
     }
   };
 
@@ -422,8 +484,7 @@ export default function AccountScreen() {
               style: 'destructive', 
               onPress: async () => {
                 try {
-                  const response = await fetch(fileUri);
-                  const jsonStr = await response.text();
+                  const jsonStr = await FileSystem.readAsStringAsync(fileUri, { encoding: FileSystem.EncodingType.UTF8 });
                   importBackupJSON(jsonStr);
                   reloadData();
                   Alert.alert('Success', 'Data restored successfully!');
@@ -444,23 +505,30 @@ export default function AccountScreen() {
   const handleWipeData = () => {
     Alert.alert(
       'Wipe All Data',
-      'This will permanently delete all transactions, budgets, and reminders, and reset account balances to 0. Categories will NOT be deleted. Are you sure?',
+      'This will permanently delete all transactions, budgets, savings goals, and reminders, and reset account balances to 0. Categories will NOT be deleted. Are you sure?',
       [
         { text: 'Cancel', style: 'cancel' },
         { 
           text: 'Wipe Data', 
           style: 'destructive',
           onPress: async () => {
-            const auth = await LocalAuthentication.authenticateAsync({ promptMessage: 'Authenticate to wipe data' });
-            if (auth.success || !biometricsEnabled) {
-              try {
-                const db = getDB();
-                db.execSync('DELETE FROM split_transactions; DELETE FROM transactions; DELETE FROM budgets; DELETE FROM reminders; UPDATE accounts SET balance = 0;');
-                reloadData();
-                Alert.alert('Success', 'Transactions, budgets, and reminders have been wiped and balances reset to 0. Your categories were preserved.');
-              } catch (e) {
-                Alert.alert('Error', (e as Error).message);
+            if (biometricsEnabled) {
+              const hasHardware = await LocalAuthentication.hasHardwareAsync();
+              const isEnrolled = await LocalAuthentication.isEnrolledAsync();
+              if (hasHardware && isEnrolled) {
+                const auth = await LocalAuthentication.authenticateAsync({ promptMessage: 'Authenticate to wipe data' });
+                if (!auth.success) {
+                  return;
+                }
               }
+            }
+            try {
+              const db = getDB();
+              db.execSync('DELETE FROM split_transactions; DELETE FROM transactions; DELETE FROM budgets; DELETE FROM goals; DELETE FROM reminders; UPDATE accounts SET balance = 0;');
+              reloadData();
+              Alert.alert('Success', 'Transactions, budgets, savings goals, and reminders have been wiped and balances reset to 0. Your categories were preserved.');
+            } catch (e) {
+              Alert.alert('Error', (e as Error).message);
             }
           }
         }
@@ -539,7 +607,7 @@ export default function AccountScreen() {
         </View>
 
         {/* Live Net Worth Card */}
-        <View style={tw`bg-white/15 border border-white/25 rounded-2xl p-4 flex-row items-center justify-between shadow-sm`}>
+        <View style={tw`bg-white/15 dark:bg-[#1D1B22] border border-white/25 dark:border-white/[0.08] rounded-2xl p-4 flex-row items-center justify-between shadow-sm`}>
           <View>
             <View style={tw`flex-row items-center mb-0.5`}>
               <Text style={tw`text-xs font-bold text-blue-100 uppercase tracking-wider mr-1.5`}>Total Net Worth</Text>
@@ -576,7 +644,7 @@ export default function AccountScreen() {
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Wallets & Core Assets
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-1 mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-1 mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           
           {/* Manage Accounts & Wallets */}
           <TouchableOpacity 
@@ -647,11 +715,11 @@ export default function AccountScreen() {
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Reports & Planning
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-1 mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-1 mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           
           <TouchableOpacity 
             onPress={() => router.push('/analytics')} 
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}
           >
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-teal-50 dark:bg-teal-500/10 rounded-full items-center justify-center mr-3`}>
@@ -680,7 +748,7 @@ export default function AccountScreen() {
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Appearance & Accent
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-3.5 mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-3.5 mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           
           {/* Accent Color Palette Picker */}
           <View style={tw`mb-4`}>
@@ -776,9 +844,9 @@ export default function AccountScreen() {
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Security & Notifications
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-1 mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-1 mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           
-          <View style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}>
+          <View style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-blue-50 dark:bg-blue-500/10 rounded-full items-center justify-center mr-3`}>
                 <Shield color="#3b82f6" size={18} />
@@ -798,8 +866,7 @@ export default function AccountScreen() {
 
           <TouchableOpacity 
             onPress={handleLockNow}
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-amber-50 dark:bg-amber-500/10 rounded-full items-center justify-center mr-3`}>
                 <Lock color="#f59e0b" size={18} />
@@ -809,7 +876,7 @@ export default function AccountScreen() {
             <ChevronRight color={textMuted} size={18} />
           </TouchableOpacity>
 
-          <View style={tw`flex-row items-center justify-between p-3.5 min-h-[48px]`}>
+          <View style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-emerald-50 dark:bg-emerald-500/10 rounded-full items-center justify-center mr-3`}>
                 <Bell color="#10b981" size={18} />
@@ -826,18 +893,35 @@ export default function AccountScreen() {
               thumbColor={'#fff'}
             />
           </View>
+
+          <TouchableOpacity 
+            onPress={() => setActiveModal('scanner_ai')}
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px]`}
+          >
+            <View style={tw`flex-row items-center flex-1 mr-2`}>
+              <View style={tw`w-9 h-9 bg-purple-50 dark:bg-purple-500/10 rounded-full items-center justify-center mr-3`}>
+                <Sparkles color="#a855f7" size={18} />
+              </View>
+              <View style={tw`flex-1`}>
+                <Text style={[tw`text-sm font-bold`, { color: textPrimary }]}>Free Online Receipt OCR Key</Text>
+                <Text style={[tw`text-xs`, { color: textSecondary }]}>
+                  {hasOcrKey ? 'OCR.space Engine 2 Ready (+ Offline Fallback)' : 'Not Set — Using 100% Free Offline OCR'}
+                </Text>
+              </View>
+            </View>
+            <ChevronRight color={textMuted} size={18} />
+          </TouchableOpacity>
         </View>
 
         {/* GROUP 5: Data Vault & Backups */}
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Data Vault & Export
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-1 mb-5 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-1 mb-5 border border-slate-200/80 dark:border-white/[0.08]`}>
           
           <TouchableOpacity 
             onPress={handleExportCSV} 
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-emerald-50 dark:bg-emerald-500/10 rounded-full items-center justify-center mr-3`}>
                 <FileSpreadsheet color="#10b981" size={18} />
@@ -852,8 +936,7 @@ export default function AccountScreen() {
 
           <TouchableOpacity 
             onPress={handleExportJSON} 
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-blue-50 dark:bg-blue-500/10 rounded-full items-center justify-center mr-3`}>
                 <DownloadCloud color="#3b82f6" size={18} />
@@ -865,8 +948,7 @@ export default function AccountScreen() {
 
           <TouchableOpacity 
             onPress={handleImportJSON} 
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-teal-50 dark:bg-teal-500/10 rounded-full items-center justify-center mr-3`}>
                 <UploadCloud color="#14b8a6" size={18} />
@@ -894,12 +976,11 @@ export default function AccountScreen() {
         <Text style={[tw`text-xs font-bold mb-2 uppercase tracking-wider ml-1`, { color: textMuted }]}>
           Help & Information
         </Text>
-        <View style={tw`bg-[#F4EFF4] dark:bg-[#211F26] rounded-2xl p-1 mb-6 border border-slate-100 dark:border-slate-800`}>
+        <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] rounded-2xl p-1 mb-6 border border-slate-200/80 dark:border-white/[0.08]`}>
           
           <TouchableOpacity 
             onPress={() => setActiveModal('faq')}
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-blue-50 dark:bg-blue-500/10 rounded-full items-center justify-center mr-3`}>
                 <BookOpen color="#3b82f6" size={18} />
@@ -911,8 +992,7 @@ export default function AccountScreen() {
 
           <TouchableOpacity 
             onPress={() => Linking.openURL('mailto:justinelance0067@gmail.com?subject=SPENT%20Support')}
-            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100 dark:border-slate-800/60`}
-          >
+            style={tw`flex-row items-center justify-between p-3.5 min-h-[48px] border-b border-slate-100/80 dark:border-white/[0.05]`}>
             <View style={tw`flex-row items-center`}>
               <View style={tw`w-9 h-9 bg-[#F3EDF7] dark:bg-[#211F26] rounded-full items-center justify-center mr-3`}>
                 <CircleHelp color="#64748b" size={18} />
@@ -943,7 +1023,9 @@ export default function AccountScreen() {
 
         {/* App Version Info */}
         <View style={tw`items-center mb-6`}>
-          <Text style={[tw`text-xs font-bold`, { color: textMuted }]}>SPENT v1.0.1 (Build 2026.09.09)</Text>
+          <Text style={[tw`text-xs font-bold`, { color: textMuted }]}>
+            SPENT v{Constants.expoConfig?.version || '1.0.5'}
+          </Text>
           <Text style={[tw`text-[11px] mt-0.5`, { color: textMuted }]}>Offline-First • Private Sandboxed SQLite</Text>
         </View>
 
@@ -962,7 +1044,8 @@ export default function AccountScreen() {
       {/* ================= MODALS ================= */}
 
       {/* 1. Accounts & Wallets Management Modal */}
-      <Modal visible={activeModal === 'accounts'} animationType="slide" transparent>
+      {activeModal === 'accounts' && (
+      <Modal visible animationType="slide" transparent>
         <View style={tw`flex-1 bg-black/50 justify-end`}>
           <View style={tw`bg-[#FEF7FF] dark:bg-[#141218] rounded-t-3xl max-h-[85%] p-6`}>
             <View style={tw`flex-row justify-between items-center mb-4`}>
@@ -1073,9 +1156,11 @@ export default function AccountScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
       {/* 2. Inter-Account Transfer Modal */}
-      <Modal visible={activeModal === 'transfer'} animationType="slide" transparent>
+      {activeModal === 'transfer' && (
+      <Modal visible animationType="slide" transparent>
         <View style={tw`flex-1 bg-black/50 justify-end`}>
           <View style={tw`bg-[#FEF7FF] dark:bg-[#141218] rounded-t-3xl p-6 max-h-[80%]`}>
             <View style={tw`flex-row justify-between items-center mb-4`}>
@@ -1163,9 +1248,11 @@ export default function AccountScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
       {/* 3. Currency Selector Modal */}
-      <Modal visible={activeModal === 'currency'} animationType="slide" transparent>
+      {activeModal === 'currency' && (
+      <Modal visible animationType="slide" transparent>
         <View style={tw`flex-1 bg-black/50 justify-end`}>
           <View style={tw`bg-[#FEF7FF] dark:bg-[#141218] rounded-t-3xl p-6 max-h-[75%]`}>
             <View style={tw`flex-row justify-between items-center mb-4`}>
@@ -1206,9 +1293,11 @@ export default function AccountScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
       {/* 4. Feature Guide & FAQ Modal */}
-      <Modal visible={activeModal === 'faq'} animationType="slide" transparent>
+      {activeModal === 'faq' && (
+      <Modal visible animationType="slide" transparent>
         <View style={tw`flex-1 bg-black/50 justify-end`}>
           <View style={tw`bg-[#FEF7FF] dark:bg-[#141218] rounded-t-3xl p-6 max-h-[85%]`}>
             <View style={tw`flex-row justify-between items-center mb-4`}>
@@ -1241,7 +1330,7 @@ export default function AccountScreen() {
                   </Text>
                 </View>
                 <Text style={[tw`text-xs leading-5`, { color: textSecondary }]}>
-                  Log borrowed money as Borrowed (expense flow) or lent money as Lent (income flow). Set repayment due dates to see them highlighted with dedicated badges in the Transactions tab.
+                  Log borrowed money as + Borrowed (Inflow) or repayments / lent money as - Repayment / Lent (Outflow). Set repayment due dates to see them highlighted with dedicated badges in the Transactions tab.
                 </Text>
               </View>
 
@@ -1279,6 +1368,61 @@ export default function AccountScreen() {
           </View>
         </View>
       </Modal>
+      )}
+
+      {/* 5. Free Online Receipt OCR Key Modal */}
+      {activeModal === 'scanner_ai' && (
+      <Modal visible animationType="slide" transparent>
+        <View style={tw`flex-1 bg-black/50 justify-end`}>
+          <View style={tw`bg-[#FEF7FF] dark:bg-[#141218] rounded-t-3xl p-6`}>
+            <View style={tw`flex-row justify-between items-center mb-3`}>
+              <Text style={[tw`text-xl font-black`, { color: textPrimary }]}>Free Online Receipt OCR</Text>
+              <TouchableOpacity onPress={() => setActiveModal(null)} style={tw`p-1.5 bg-[#F3EDF7] dark:bg-[#211F26] rounded-full`}>
+                <X size={20} color={textMuted} />
+              </TouchableOpacity>
+            </View>
+            <Text style={[tw`text-xs leading-5 mb-4`, { color: textSecondary }]}>
+              Optional: Paste a free OCR.space API key (ocr.space/ocrapi — 25,000 free scans/month, no credit card) for Engine 2 table OCR online. When offline or unset, SPENT automatically uses 100% free local OCR + trained line filtering.
+            </Text>
+            <TextInput
+              style={[tw`bg-[#F4EFF4] dark:bg-[#211F26] px-4 py-3.5 rounded-2xl text-sm font-semibold mb-4 border border-slate-200 dark:border-slate-800 min-h-[48px]`, { color: textPrimary }]}
+              placeholder="Paste free OCR.space API key"
+              placeholderTextColor={textMuted}
+              value={ocrSpaceApiKey}
+              onChangeText={setOcrSpaceApiKey}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={tw`flex-row gap-2.5`}>
+              {ocrSpaceApiKey.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => {
+                    updateOcrSpaceApiKey('');
+                    setOcrSpaceApiKey('');
+                    setHasOcrKey(Boolean(process.env.EXPO_PUBLIC_OCR_SPACE_API_KEY));
+                    setActiveModal(null);
+                  }}
+                  style={tw`flex-1 py-3.5 min-h-[48px] justify-center rounded-2xl items-center bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/20`}
+                >
+                  <Text style={tw`text-rose-500 font-bold text-sm`}>Clear Key</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                onPress={() => {
+                  updateOcrSpaceApiKey(ocrSpaceApiKey);
+                  setHasOcrKey(Boolean(ocrSpaceApiKey.trim() || process.env.EXPO_PUBLIC_OCR_SPACE_API_KEY));
+                  setActiveModal(null);
+                }}
+                style={[tw`flex-2 py-3.5 min-h-[48px] justify-center rounded-2xl items-center shadow-md`, { backgroundColor: accentColor }]}
+              >
+                <Text style={[tw`font-bold text-sm`, { color: textOnAccent }]}>Save Key</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+      )}
 
     </View>
   );

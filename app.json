@@ -59,7 +59,8 @@
         {
           "photosPermission": "Allow SPENT to access your photos to scan receipt images."
         }
-      ]
+      ],
+      "./plugins/withAndroidHardening"
     ],
     "extra": {
       "router": {},

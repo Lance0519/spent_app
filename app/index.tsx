@@ -61,8 +61,7 @@ export default function WelcomeScreen() {
       loginUser();
       router.replace('/(tabs)');
     } catch {
-      loginUser();
-      router.replace('/(tabs)');
+      Alert.alert('Authentication Error', 'Could not verify authentication. Please try again.');
     }
   };
 

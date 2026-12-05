@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useMemo } from 'react';
 import { View, Text, TouchableOpacity, ScrollView as RNScrollView, TextInput, Alert, Modal } from 'react-native';
 import { ScrollView as GestureScrollView } from 'react-native-gesture-handler';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -27,9 +27,23 @@ export default function BudgetsScreen() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [spentTotals, setSpentTotals] = useState<Record<string, number>>({});
   
-  // Bottom Sheet Refs
+  // Bottom Sheet Refs & Memoized Options
   const budgetSheetRef = useRef<BottomSheet>(null);
   const goalSheetRef = useRef<BottomSheet>(null);
+  const budgetSnapPoints = useMemo(() => ['65%'], []);
+  const goalSnapPoints = useMemo(() => ['60%'], []);
+  const renderBackdrop = useCallback(
+    (backdropProps: any) => (
+      <BottomSheetBackdrop
+        {...backdropProps}
+        disappearsOnIndex={-1}
+        appearsOnIndex={0}
+        opacity={0.5}
+        pressBehavior="close"
+      />
+    ),
+    []
+  );
   
   // Budget Form State
   const [editingBudgetId, setEditingBudgetId] = useState<number | null>(null);
@@ -64,22 +78,35 @@ export default function BudgetsScreen() {
       if (accs.length > 0 && !depositAccountId) {
         setDepositAccountId(accs[0].id);
       }
-      
-      // Fetch only expenses for the current month in SQL
-      const currentMonthPrefix = new Date().toISOString().slice(0, 7);
-      const txs = FinanceService.getTransactions({ type: 'expense' });
-      
-      const totals: Record<string, number> = {};
-      txs.forEach((tx: any) => {
-        if (tx.date && tx.date.startsWith(currentMonthPrefix)) {
-          totals[tx.category] = (totals[tx.category] || 0) + Math.abs(tx.amount);
-        }
-      });
-      setSpentTotals(totals);
+
+      // Bounded current-month SQL category expense aggregation (never loads historical rows into RAM)
+      setSpentTotals(FinanceService.getMonthlyCategoryExpenses());
     } catch (e) {
       console.warn('Budgets fetchData failed:', e);
     }
   };
+
+  const budgetOverview = useMemo(() => {
+    let totalLimit = 0;
+    let totalSpent = 0;
+    for (const b of budgets) {
+      totalLimit += b.amount || 0;
+      totalSpent += spentTotals[b.category] || 0;
+    }
+    const pct = totalLimit > 0 ? Math.min(100, (totalSpent / totalLimit) * 100) : 0;
+    return { totalLimit, totalSpent, pct, isOver: totalSpent > totalLimit };
+  }, [budgets, spentTotals]);
+
+  const goalsOverview = useMemo(() => {
+    let totalSaved = 0;
+    let totalTarget = 0;
+    for (const g of goals) {
+      totalSaved += g.current_amount || 0;
+      totalTarget += g.target_amount || 0;
+    }
+    const pct = totalTarget > 0 ? Math.min(100, (totalSaved / totalTarget) * 100) : 0;
+    return { totalSaved, totalTarget, pct };
+  }, [goals]);
 
   const openAddBudget = () => {
     setEditingBudgetId(null);
@@ -101,16 +128,25 @@ export default function BudgetsScreen() {
     if (!budgetCat) return Alert.alert('Error', 'Please select a category');
     if (isNaN(num) || num <= 0) return Alert.alert('Error', 'Please enter a valid monthly limit');
 
-    if (editingBudgetId) {
-      FinanceService.updateBudget(editingBudgetId, budgetCat, num, 'monthly');
-    } else {
-      FinanceService.saveBudget(budgetCat, num, 'monthly');
+    try {
+      if (editingBudgetId) {
+        const duplicate = budgets.some(b => b.category === budgetCat && b.id !== editingBudgetId);
+        if (duplicate) {
+          Alert.alert('Duplicate Budget', `A monthly budget already exists for "${budgetCat}". Edit or delete that budget instead.`);
+          return;
+        }
+        FinanceService.updateBudget(editingBudgetId, budgetCat, num, 'monthly');
+      } else {
+        FinanceService.saveBudget(budgetCat, num, 'monthly');
+      }
+      fetchData();
+      budgetSheetRef.current?.close();
+      setEditingBudgetId(null);
+      setBudgetCat('');
+      setBudgetAmount('');
+    } catch (e) {
+      Alert.alert('Error', (e as Error).message || 'Could not save budget.');
     }
-    fetchData();
-    budgetSheetRef.current?.close();
-    setEditingBudgetId(null);
-    setBudgetCat('');
-    setBudgetAmount('');
   };
 
   const handleDeleteBudget = (id?: number) => {
@@ -260,7 +296,27 @@ export default function BudgetsScreen() {
                 </TouchableOpacity>
               </View>
             ) : (
-              budgets.map(budget => {
+              <>
+              <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] p-5 rounded-3xl shadow-sm mb-4 border border-slate-200/80 dark:border-white/[0.08]`}>
+                <View style={tw`flex-row justify-between items-center mb-2`}>
+                  <Text style={[tw`text-xs font-bold uppercase tracking-wider`, { color: textMuted }]}>Monthly Budget Overview</Text>
+                  <Text style={[tw`text-xs font-black`, budgetOverview.isOver ? tw`text-rose-500` : { color: accentColor }, { fontVariant: ['tabular-nums'] }]}>
+                    {budgetOverview.pct.toFixed(0)}% used
+                  </Text>
+                </View>
+                <View style={tw`flex-row items-baseline justify-between mb-2.5`}>
+                  <Text style={[tw`text-2xl font-black`, budgetOverview.isOver ? tw`text-rose-500` : { color: textPrimary }, { fontVariant: ['tabular-nums'] }]}>
+                    {formatCurrency(budgetOverview.totalSpent)}
+                  </Text>
+                  <Text style={[tw`text-xs font-bold`, { color: textSecondary, fontVariant: ['tabular-nums'] }]}>
+                    of {formatCurrency(budgetOverview.totalLimit)} limit
+                  </Text>
+                </View>
+                <View style={tw`h-2.5 bg-[#F3EDF7] dark:bg-[#2B2930] rounded-full overflow-hidden`}>
+                  <View style={[tw`h-full rounded-full`, { width: `${budgetOverview.pct}%`, backgroundColor: budgetOverview.isOver ? '#ef4444' : accentColor }]} />
+                </View>
+              </View>
+              {budgets.map(budget => {
                 const catObj = categories.find(c => c.name === budget.category);
                 const IconComp = catObj ? (IconMap[catObj.icon] || Tag) : Tag;
                 const spent = spentTotals[budget.category] || 0;
@@ -270,7 +326,7 @@ export default function BudgetsScreen() {
                 const remaining = budget.amount - spent;
                 
                 return (
-                  <View key={budget.id} style={tw`bg-[#F4EFF4] dark:bg-[#211F26] p-5 rounded-3xl shadow-sm mb-4 border border-slate-100 dark:border-slate-800`}>
+                  <View key={budget.id} style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] p-5 rounded-3xl shadow-sm mb-4 border border-slate-200/80 dark:border-white/[0.08]`}>
                     <View style={tw`flex-row justify-between items-center mb-3`}>
                       <View style={tw`flex-row items-center flex-1 mr-2`}>
                         <View style={[tw`w-10 h-10 rounded-full items-center justify-center mr-3`, { backgroundColor: catObj ? `${catObj.color}20` : '#f1f5f9' }]}>
@@ -301,13 +357,13 @@ export default function BudgetsScreen() {
                     <View style={tw`flex-row justify-between items-end mb-2`}>
                       <View>
                         <Text style={[tw`text-xs font-semibold mb-0.5`, { color: textSecondary }]}>Spent</Text>
-                        <Text style={[tw`text-2xl font-black`, isOver ? tw`text-rose-500` : { color: textPrimary }]}>
+                        <Text style={[tw`text-2xl font-black`, isOver ? tw`text-rose-500` : { color: textPrimary }, { fontVariant: ['tabular-nums'] }]}>
                           {formatCurrency(spent)}
                         </Text>
                       </View>
                       <View style={tw`items-end`}>
                         <Text style={[tw`text-xs font-semibold mb-0.5`, { color: textSecondary }]}>Limit</Text>
-                        <Text style={[tw`text-sm font-bold`, { color: textSecondary }]}>
+                        <Text style={[tw`text-sm font-bold`, { color: textSecondary, fontVariant: ['tabular-nums'] }]}>
                           {formatCurrency(budget.amount)}
                         </Text>
                       </View>
@@ -349,7 +405,8 @@ export default function BudgetsScreen() {
                     </View>
                   </View>
                 );
-              })
+              })}
+              </>
             )}
           </View>
         )}
@@ -369,12 +426,32 @@ export default function BudgetsScreen() {
                 </TouchableOpacity>
               </View>
             ) : (
-              goals.map(goal => {
+              <>
+              <View style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] p-5 rounded-3xl shadow-sm mb-4 border border-slate-200/80 dark:border-white/[0.08]`}>
+                <View style={tw`flex-row justify-between items-center mb-2`}>
+                  <Text style={[tw`text-xs font-bold uppercase tracking-wider`, { color: textMuted }]}>Savings Goals Overview</Text>
+                  <Text style={[tw`text-xs font-black text-emerald-500`, { fontVariant: ['tabular-nums'] }]}>
+                    {goalsOverview.pct.toFixed(0)}% funded
+                  </Text>
+                </View>
+                <View style={tw`flex-row items-baseline justify-between mb-2.5`}>
+                  <Text style={[tw`text-2xl font-black`, { color: textPrimary, fontVariant: ['tabular-nums'] }]}>
+                    {formatCurrency(goalsOverview.totalSaved)}
+                  </Text>
+                  <Text style={[tw`text-xs font-bold`, { color: textSecondary, fontVariant: ['tabular-nums'] }]}>
+                    of {formatCurrency(goalsOverview.totalTarget)} goal
+                  </Text>
+                </View>
+                <View style={tw`h-2.5 bg-[#F3EDF7] dark:bg-[#2B2930] rounded-full overflow-hidden`}>
+                  <View style={[tw`h-full rounded-full bg-emerald-500`, { width: `${goalsOverview.pct}%` }]} />
+                </View>
+              </View>
+              {goals.map(goal => {
                 const progress = Math.min((goal.current_amount / goal.target_amount) * 100, 100);
                 const remaining = Math.max(goal.target_amount - goal.current_amount, 0);
 
                 return (
-                  <View key={goal.id} style={tw`bg-[#F4EFF4] dark:bg-[#211F26] p-5 rounded-3xl shadow-sm mb-4 border border-slate-100 dark:border-slate-800`}>
+                  <View key={goal.id} style={tw`bg-[#F4EFF4] dark:bg-[#1D1B22] p-5 rounded-3xl shadow-sm mb-4 border border-slate-200/80 dark:border-white/[0.08]`}>
                     <View style={tw`flex-row justify-between items-center mb-3`}>
                       <Text style={[tw`text-lg font-black`, { color: textPrimary }]}>{goal.title}</Text>
                       <View style={tw`flex-row items-center gap-2`}>
@@ -391,8 +468,8 @@ export default function BudgetsScreen() {
                     </View>
 
                     <View style={tw`flex-row justify-between items-end mb-2`}>
-                      <Text style={[tw`text-2xl font-black`, { color: textPrimary }]}>{formatCurrency(goal.current_amount)}</Text>
-                      <Text style={[tw`text-sm font-bold mb-1`, { color: textSecondary }]}>/ {formatCurrency(goal.target_amount)}</Text>
+                      <Text style={[tw`text-2xl font-black`, { color: textPrimary, fontVariant: ['tabular-nums'] }]}>{formatCurrency(goal.current_amount)}</Text>
+                      <Text style={[tw`text-sm font-bold mb-1`, { color: textSecondary, fontVariant: ['tabular-nums'] }]}>/ {formatCurrency(goal.target_amount)}</Text>
                     </View>
 
                     <View style={tw`h-3 bg-[#F3EDF7] dark:bg-[#2B2930] rounded-full overflow-hidden mb-3`}>
@@ -415,7 +492,8 @@ export default function BudgetsScreen() {
                     </View>
                   </View>
                 );
-              })
+              })}
+              </>
             )}
           </View>
         )}
@@ -425,9 +503,9 @@ export default function BudgetsScreen() {
       <BottomSheet 
         ref={budgetSheetRef} 
         index={-1} 
-        snapPoints={['65%']} 
+        snapPoints={budgetSnapPoints} 
         enablePanDownToClose 
-        backdropComponent={props => <BottomSheetBackdrop {...props} disappearsOnIndex={-1} appearsOnIndex={0} opacity={0.5} pressBehavior="close" />}
+        backdropComponent={renderBackdrop}
         backgroundStyle={{ backgroundColor: isDark ? '#141218' : '#FEF7FF', borderTopLeftRadius: 24, borderTopRightRadius: 24 }} 
         handleIndicatorStyle={{ backgroundColor: isDark ? '#334155' : '#cbd5e1' }}
       >
@@ -502,9 +580,9 @@ export default function BudgetsScreen() {
       <BottomSheet 
         ref={goalSheetRef} 
         index={-1} 
-        snapPoints={['60%']} 
+        snapPoints={goalSnapPoints} 
         enablePanDownToClose 
-        backdropComponent={props => <BottomSheetBackdrop {...props} disappearsOnIndex={-1} appearsOnIndex={0} opacity={0.5} pressBehavior="close" />}
+        backdropComponent={renderBackdrop}
         backgroundStyle={{ backgroundColor: isDark ? '#141218' : '#FEF7FF', borderTopLeftRadius: 24, borderTopRightRadius: 24 }} 
         handleIndicatorStyle={{ backgroundColor: isDark ? '#334155' : '#cbd5e1' }}
       >
@@ -539,7 +617,8 @@ export default function BudgetsScreen() {
       </BottomSheet>
 
       {/* Goal Deposit Modal */}
-      <Modal visible={depositModalVisible} transparent animationType="fade">
+      {depositModalVisible && (
+      <Modal visible transparent animationType="fade">
         <View style={tw`flex-1 bg-black/50 items-center justify-center p-6`}>
           <View style={tw`w-full bg-[#FEF7FF] dark:bg-[#211F26] rounded-3xl p-6 border border-slate-100 dark:border-slate-800`}>
             <View style={tw`flex-row justify-between items-center mb-4`}>
@@ -631,6 +710,7 @@ export default function BudgetsScreen() {
           </View>
         </View>
       </Modal>
+      )}
 
     </SafeAreaView>
   );

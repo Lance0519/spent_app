@@ -36,13 +36,15 @@ function RootNavigation() {
         <StatusBar style={isDark ? 'light' : 'dark'} />
         <Stack screenOptions={{
           headerShown: false,
+          freezeOnBlur: true,
           contentStyle: { backgroundColor: isDark ? '#141218' : '#FEF7FF' }
         }}>
           <Stack.Screen name="index" />
           <Stack.Screen name="(tabs)" />
         </Stack>
 
-        <Modal visible={!authChecked || isLocked} animationType="fade" transparent={false}>
+        {(!authChecked || isLocked) && (
+        <Modal visible animationType="fade" transparent={false}>
           <View style={tw`flex-1 bg-[#FEF7FF] dark:bg-[#141218] items-center justify-center p-6`}>
             <View style={[tw`w-24 h-24 rounded-full items-center justify-center mb-6`, { backgroundColor: `${accentColor}20` }]}>
               <Shield size={44} color={accentColor} />
@@ -78,6 +80,7 @@ function RootNavigation() {
             )}
           </View>
         </Modal>
+        )}
       </GestureHandlerRootView>
     </ThemeProvider>
   );

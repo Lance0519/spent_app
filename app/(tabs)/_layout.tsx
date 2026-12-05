@@ -23,10 +23,13 @@ export default function TabLayout() {
   return (
     <Tabs screenOptions={{ 
       headerShown: false,
+      lazy: true,
+      freezeOnBlur: true,
       tabBarActiveTintColor: accentColor,
       tabBarInactiveTintColor: textSecondary,
+      tabBarLabelStyle: { fontSize: 11, fontWeight: '700' },
       tabBarStyle: [
-        tw`bg-[#FEF7FF] dark:bg-[#141218] border-t border-[#F4EFF4] dark:border-[#49454F]`,
+        tw`bg-[#FEF7FF] dark:bg-[#1A1820] border-t border-slate-200/70 dark:border-white/[0.08]`,
         {
           height: tabHeight,
           paddingBottom: bottomPadding,

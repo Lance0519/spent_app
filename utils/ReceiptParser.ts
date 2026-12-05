@@ -1,3 +1,5 @@
+import { classifyReceiptLine } from './ReceiptLineClassifier';
+
 export interface BoundingFrame {
   top: number;
   left: number;
@@ -41,6 +43,11 @@ export interface ParsedReceipt {
   items: ReceiptItem[];
   rawText: string;
   formattedNotes: string;
+  dueDate?: string | null;
+  isUtilityBill?: boolean;
+  categoryHint?: string | null;
+  sourceEngine?: 'ocr-space' | 'ml-kit' | 'web-ocr' | 'demo';
+  filteredLinesCount?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -88,7 +95,7 @@ export interface ParsedMeralcoBill extends ParsedReceipt {
 }
 
 // ---------------------------------------------------------------------------
-// Meralco Charge Categories Definition
+// Meralco & General Utility Charge Categories Definitions
 // ---------------------------------------------------------------------------
 
 export const MERALCO_CHARGE_CATEGORIES: MeralcoChargeCategoryDef[] = [
@@ -191,51 +198,113 @@ export const MERALCO_CHARGE_CATEGORIES: MeralcoChargeCategoryDef[] = [
   },
 ];
 
+export const GENERAL_UTILITY_CHARGE_CATEGORIES: MeralcoChargeCategoryDef[] = [
+  {
+    key: 'basic_charge',
+    label: 'Basic Charge',
+    patterns: [/\bbasic\s*charge\b/i, /\bwater\s*charge\b/i, /\bbase\s*rate\b/i],
+  },
+  {
+    key: 'environmental_charge',
+    label: 'Environmental Charge',
+    patterns: [/\benvironmental\s*charge\b/i, /\benv\s*charge\b/i],
+  },
+  {
+    key: 'sewerage_charge',
+    label: 'Sewerage Charge',
+    patterns: [/\bsewerage\s*charge\b/i, /\bsanitation\s*charge\b/i],
+  },
+  {
+    key: 'maintenance_service',
+    label: 'Maintenance Service Charge',
+    patterns: [/\bmaintenance\s*service\s*charge\b/i, /\bmsc\b/i],
+  },
+  {
+    key: 'fcda',
+    label: 'FCDA',
+    patterns: [/\bfcda\b/i, /\bforeign\s*currency\s*differential\b/i],
+  },
+  {
+    key: 'monthly_service_fee',
+    label: 'Monthly Service Fee',
+    patterns: [/\bmonthly\s*(?:service\s*)?(?:fee|charge|recurring)\b/i, /\bmsf\b/i],
+  },
+  {
+    key: 'plan_charge',
+    label: 'Plan Charge',
+    patterns: [/\bplan\s*(?:charge|fee|subscription)\b/i, /\bbroadband\b/i, /\bfiber\b/i, /\bpostpaid\b/i],
+  },
+  {
+    key: 'add_ons',
+    label: 'Add-ons & Usage',
+    patterns: [/\badd[\s-]*ons?\b/i, /\bdata\s*(?:usage|charge|boost)\b/i, /\broaming\b/i, /\bexcess\s*usage\b/i],
+  },
+  {
+    key: 'installation_fee',
+    label: 'Installation / Equipment Fee',
+    patterns: [/\binstallation\s*fee\b/i, /\bmodem\b/i, /\bdevice\s*(?:fee|amortization)\b/i],
+  },
+  {
+    key: 'late_payment_fee',
+    label: 'Late Payment / Penalty',
+    patterns: [/\blate\s*payment\b/i, /\bsurcharge\b/i, /\bpenalty\b/i],
+  },
+  {
+    key: 'gov_taxes_vat',
+    label: 'Government Taxes / VAT',
+    patterns: [/\bgovernment\s*taxes?\b/i, /\bvalue\s*added\s*tax\b/i, /\b12%\s*vat\b/i, /\bvat\b/i],
+  },
+  {
+    key: 'adjustments_credits',
+    label: 'Adjustments / Credits',
+    patterns: [/\badjustments?\b/i, /\bcredits?\b/i, /\brebates?\b/i, /\bdiscount\b/i],
+  },
+];
+
 // ---------------------------------------------------------------------------
 // OCR Centavo Validation & Fallback
 // ---------------------------------------------------------------------------
 
-/**
- * Validation step: Checks the extracted number string for a decimal period.
- * Due to scanner hardware limitations (low DPI, binarization thresholding,
- * faint dot-matrix or thermal print), decimal points are frequently lost in OCR.
- *
- * If the period is missing:
- * Converts the string to a number and divides it by 100 to restore correct centavo placement.
- *
- * Examples:
- * - "3,542.50" -> hasPeriod: true  -> 3542.50
- * - "354250"   -> hasPeriod: false -> 3542.50 (restored by dividing 354250 / 100)
- * - "184215"   -> hasPeriod: false -> 1842.15
- * - "4500"     -> hasPeriod: false -> 45.00
- * - "45.00"    -> hasPeriod: true  -> 45.00
- *
- * @param raw - The raw numeric string extracted from OCR (e.g., "354250", "3,542.50", "₱ 184215")
- * @returns ValidatedAmountResult containing the normalized monetary amount and audit flags
- */
+export function repairOcrPriceToken(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let s = raw
+    .replace(/[₱\$]|PHP|Php|php/gi, '')
+    .replace(/\s*([.,])\s*/g, '$1')
+    .trim();
+
+  // Fix common thermal OCR digit confusions only when token already contains digits
+  if (/\d/.test(s)) {
+    s = s
+      .replace(/(?<=\d)[Oo]|[Oo](?=\d)/g, '0')
+      .replace(/(?<=[.,])[Oo]/g, '0')
+      .replace(/[Oo](?=[.,]\d)/g, '0')
+      .replace(/(?<=\d)[lI|]|[lI|](?=\d)/g, '1')
+      .replace(/(?<=[.,])[lI|]/g, '1')
+      .replace(/(?<=\d)[Ss]|[Ss](?=\d)/g, '5')
+      .replace(/(?<=[.,])[Ss]/g, '5')
+      .replace(/(?<=\d)B|B(?=\d)/g, '8');
+  }
+
+  // Convert trailing decimal comma (e.g. "123,50" or "1,862,95") to period
+  s = s.replace(/(\d),(\d{2})$/, '$1.$2');
+  return s;
+}
+
 export function validateAndParseCentavoAmount(raw: string): ValidatedAmountResult {
   if (!raw || typeof raw !== 'string') {
     return { amount: 0, rawString: '', hasPeriod: false, wasAdjustedByFallback: false };
   }
 
-  // 1. Check for negative sign or parentheses (e.g. -0.10 or (0.10) for discounts/subsidies)
-  const isNegative = raw.includes('-') || /\(\s*[\d.,]+\s*\)/.test(raw);
+  const isNegative = raw.includes('-') || /\(\s*[\d.,OoIl|SsB]+\s*\)/.test(raw);
+  const sanitized = repairOcrPriceToken(raw).replace(/\s+/g, '');
 
-  // 2. Strip currency symbols (₱, P, Php, PHP, $), spaces, and non-numeric characters
-  const sanitized = raw.replace(/[₱\$\s]|PHP|Php|php/gi, '').trim();
-
-  // 3. Extract contiguous numeric pattern (with optional comma grouping and optional decimal)
   const match = sanitized.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)/);
   if (!match) {
     return { amount: 0, rawString: raw, hasPeriod: false, wasAdjustedByFallback: false };
   }
 
   const extractedNumStr = match[0];
-
-  // 4. Validation Step: Check if the extracted number string contains a period
   const hasPeriod = extractedNumStr.includes('.');
-
-  // 5. Remove comma thousands separators
   const digitsOnlyStr = extractedNumStr.replace(/,/g, '');
   const parsedValue = parseFloat(digitsOnlyStr);
 
@@ -248,8 +317,6 @@ export function validateAndParseCentavoAmount(raw: string): ValidatedAmountResul
   }
 
   if (!hasPeriod) {
-    // Hardware limitation fallback:
-    // Period is missing; convert string to number and divide by 100 to restore centavo placement.
     const signedVal = isNegative ? -parsedValue : parsedValue;
     const restoredAmount = Number((signedVal / 100).toFixed(2));
     return {
@@ -260,7 +327,6 @@ export function validateAndParseCentavoAmount(raw: string): ValidatedAmountResul
     };
   }
 
-  // Period is present; format to 2 decimal places with proper sign
   const signedAmount = isNegative ? -parsedValue : parsedValue;
   return {
     amount: Number(signedAmount.toFixed(2)),
@@ -270,49 +336,38 @@ export function validateAndParseCentavoAmount(raw: string): ValidatedAmountResul
   };
 }
 
-/**
- * Convenience wrapper returning directly the parsed amount with fallback.
- */
 export function parseAmountWithCentavoFallback(raw: string): number {
   return validateAndParseCentavoAmount(raw).amount;
 }
 
-/**
- * Standard monetary parser for commercial receipts (does not divide by 100).
- * Handles numbers with or without comma separators and decimal points.
- * E.g. "1,862.95" -> 1862.95, "52.00" -> 52.00, "20" -> 20.00
- */
-export function parseCurrencyAmount(raw: string): number {
+export function parseCurrencyAmount(raw: string, allowNegative: boolean = false): number {
   if (!raw || typeof raw !== 'string') return 0;
-  const sanitized = raw.replace(/[₱\$\s]|PHP|Php|php/gi, '').trim();
+  const isNegative = allowNegative && (/^-/.test(raw.trim()) || /\(\s*[\d.,OoIl|SsB]+\s*\)/.test(raw));
+  const sanitized = repairOcrPriceToken(raw).replace(/\s+/g, '');
   const match = sanitized.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/);
   if (!match) return 0;
   const digits = match[0].replace(/,/g, '');
   const parsed = parseFloat(digits);
-  return isNaN(parsed) || parsed <= 0 ? 0 : Number(parsed.toFixed(2));
+  if (isNaN(parsed) || parsed <= 0) return 0;
+  const signed = isNegative ? -parsed : parsed;
+  return Number(signed.toFixed(2));
 }
 
-/**
- * Checks whether a line represents a quantity multiplier (e.g. "2 X 61.75", "4 X 25.25", "2 @ 40.00")
- */
 export function isMultiplierLine(text: string): boolean {
-  return /^\s*\d{1,3}\s*[xX@*]\s*[\d,.]+\s*$/.test(text.trim());
+  return /^\s*\d{1,3}\s*[xX@*]\s*[\d,.]+(?:\s+[\d,.]+)?(?:\s*[vVnNeEzZtTaAbB*]{1,2})?\s*$/.test(text.trim());
 }
 
-/**
- * Extracts quantity and unit price from a multiplier line.
- */
-export function parseMultiplier(text: string): { qty: number; unitPrice: number } | null {
-  const match = text.trim().match(/^(\d{1,3})\s*[xX@*]\s*([\d,.]+)/);
+export function parseMultiplier(text: string): { qty: number; unitPrice: number; lineTotal?: number } | null {
+  const match = text
+    .trim()
+    .match(/^(\d{1,3})\s*[xX@*]\s*(?:[₱\$]|PHP|Php)?\s*([\d,]+(?:\.\d{1,2})?)(?:\s+(?:[₱\$]|PHP|Php)?\s*([\d,]+(?:\.\d{1,2})?))?(?:\s*(?:NV|VAT|[VEZTAB*]))?$/i);
   if (!match) return null;
   const qty = parseInt(match[1], 10);
   const unitPrice = parseCurrencyAmount(match[2]);
-  return qty > 0 ? { qty, unitPrice } : null;
+  const lineTotal = match[3] ? parseCurrencyAmount(match[3]) : undefined;
+  return qty > 0 ? { qty, unitPrice, lineTotal } : null;
 }
 
-/**
- * Strips leading tax indicators (+, -, *, •, V, T), bullet points, and trailing symbols from item names.
- */
 export function cleanItemDescription(desc: string): string {
   return desc
     .replace(/^[\s+*\-•vVtT]\s*/, '')
@@ -322,40 +377,46 @@ export function cleanItemDescription(desc: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Non-item filter regular expressions
+// Strict Non-Item / Noise Filter Regular Expressions
 // ---------------------------------------------------------------------------
 
 const EXCLUDED_PATTERNS = [
   // Tax lines & percentages
-  /\b(?:tax|vat|vatable|vat-exempt|exempt|zero-rated|12%|percentage)\b/i,
-  // Barcodes, SKUs, card numbers, and long number identifiers
+  /\b(?:tax|vat|vatable|vat-exempt|non-vat|exempt|zero-rated|less\s*vat|ewt|withholding|12%|percentage)\b/i,
+  // Barcodes, SKUs, card numbers, timestamps, and long number identifiers
   /\b(?:barcode|ean|sku|upc|item#|code#)\b/i,
-  /\b\d{10,}\b/,
-  /\b\d{4}[-\s]?\d{4}[-\s]?[xX0-9]{4}[-\s]?[xX0-9]{4}\b/,
+  /\b\d{8,}\b/,
+  /\b\d{4}[-\s]?\d{4}[-\s]?[xX*0-9]{4}[-\s]?[xX*0-9]{4}\b/,
+  /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?$/i,
+  // BIR / POS registration & legal disclaimers
+  /\b(?:tin|vat-reg|ptu|accr|accreditation|permit|date\s*issued|valid\s*until|bir|official\s*receipt|sales\s*invoice|acknowledgement|pos\s*provider)\b/i,
+  /\b(?:this\s*serves\s*as|not\s*valid\s*for|valid\s*as\s*official)\b/i,
+  /\b(?:sn|min|serial|si|or|ar)\s*[:#\d]/i,
+  /\b(?:sn#|min#|si#|or#|ar#)\b/i,
   // Addresses, branches, and locations
-  /\b(?:street|st\.|ave\.|avenue|blvd\.|boulevard|rd\.|road|brgy\.|barangay|city|bldg\.|building|mall|flr|floor|unit|drive|dr\.|poblacion)\b/i,
-  // Contact & Business Registration (only match sn/min when followed by #, :, or digits)
-  /\b(?:tin|tel|telephone|phone|fax|mobile|cel|contact|permit)\b/i,
-  /\b(?:sn|min|serial)\s*[:#\d]/i,
-  /\b(?:sn#|min#|si#)\b/i,
+  /\b(?:street|st\.|ave\.|avenue|blvd\.|boulevard|rd\.|road|brgy\.|barangay|city|metro\s*manila|ncr|philippines|bldg\.|building|mall|flr|floor|unit|drive|dr\.|poblacion|zone|dist\.?)\b/i,
+  // Contact & Web
+  /\b(?:tel|telephone|phone|fax|mobile|cel|contact|hotline)\b/i,
+  /(?:www\.|\.com\b|\.ph\b)/i,
   // POS & transaction metadata
-  /\b(?:cashier|terminal|pos|station|receipt\s*(?:no|#)?|invoice\s*(?:no|#)?|or\s*(?:no|#)?|txn\s*(?:no|#)?|trans\s*(?:no|#)?|order\s*(?:no|#)?|table|pax|guest|server|clerk|shift)\b/i,
-  // Payment methods and tendering
-  /\b(?:cash\s*tendered|change\s*due|offline\s*bdo|bdo\s*credit|visa\s*credit|mastercard|card\s*number)\b/i,
-  // Summary header lines
-  /\b(?:subtotal|sub-total|grand\s*total|amount\s*due|balance\s*due|please\s*pay)\b/i,
+  /\b(?:cashier|terminal|pos|station|register|receipt\s*(?:no|#)?|invoice\s*(?:no|#)?|txn\s*(?:no|#)?|trans\s*(?:no|#)?|order\s*(?:no|#)?|queue|table|pax|guest|server|clerk|shift)\b/i,
+  // Payment methods, tendering, and card slips
+  /\b(?:cash\s*tendered|amount\s*tendered|change\s*due|change\b|tendered|paid\b|offline\s*bdo|bdo\s*credit|bpi|metrobank|gcash|maya|qrph|visa\s*(?:credit|debit)?|mastercard|debit\s*card|credit\s*card|card\s*(?:no|number)|batch|rrn|aid|arqc|tvr)\b/i,
+  // Summary header & footer lines
+  /\b(?:subtotal|sub-total|grand\s*total|amount\s*due|balance\s*due|please\s*pay|total\s*due|net\s*amount|total\s*qty|total\s*items|item\s*count|you\s*saved)\b/i,
   // Greeting, courtesy, and footer notes
-  /\b(?:thank\s*you|please\s*come\s*again|visit\s*again|customer\s*copy|store\s*copy|merchant\s*copy|keep\s*this\s*copy|powered\s*by|system\s*generated)\b/i,
+  /\b(?:thank\s*you|please\s*come\s*again|visit\s*again|customer\s*copy|store\s*copy|merchant\s*copy|keep\s*this|powered\s*by|system\s*generated|reprint|duplicate)\b/i,
   // Footer metadata (Auth, Terminal, Items Purchased, Loyalty)
-  /\b(?:issuer(?:\s*name|\s*id)?|auth(?:\s*code)?|trace\s*no|ref\s*no|approval\s*code|items?\s*purchased|member\s*id|member\s*name|loyalty|points\s*earned)\b/i,
+  /\b(?:issuer(?:\s*name|\s*id)?|auth(?:\s*code)?|trace\s*no|ref\s*no|approval\s*code|merchant\s*id|items?\s*purchased|member\s*id|member\s*name|loyalty|points\s*earned)\b/i,
   /\b(?:vatable\s*sales?|vat\s*amount|net\s*sales?)\b/i,
-  /^[*\-=_#~]+$/,
+  // Utility bill non-charge metadata
+  /\b(?:previous\s*reading|present\s*reading|current\s*reading|kwh|cu\.?\s*m|consumption|meter\s*no|rate\s*schedule|billing\s*period|statement\s*date|bill\s*date|due\s*date|account\s*(?:no|number)|service\s*id|previous\s*balance|payment\s*received|balance\s*forwarded|disconnection)\b/i,
+  /^[*\-=_#~.]+$/,
   /^php$/i,
 ];
 
-/**
- * Checks whether a line matches non-item criteria (tax %, address, metadata, barcode, etc.)
- */
+const DISCOUNT_LINE_REGEX = /\b(?:discount|promo|voucher|less|sc|pwd|subsidy|rebate|senior\s*citizen|lifeline)\b/i;
+
 export function isNonItemLine(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 2) return true;
@@ -367,18 +428,65 @@ export function isNonItemLine(text: string): boolean {
   return false;
 }
 
-/**
- * Extracts a price value from text (e.g. "₱ 1,250.50" -> 1250.50)
- */
 export function extractPrice(text: string): number | null {
   const res = parseCurrencyAmount(text);
   return res > 0 ? res : null;
 }
 
 /**
- * Extracts the merchant name by taking the topmost recognized line of text.
- * Prioritizes recognizable store and supermarket brands.
+ * Defense-in-depth post-filter applied to both AI Vision and local OCR item lists
+ * to strip residual noise lines, zero/invalid prices, and normalize amounts.
  */
+export function sanitizeAndFilterItems(items: ReceiptItem[]): { items: ReceiptItem[]; removedCount: number } {
+  const kept: ReceiptItem[] = [];
+  let removedCount = 0;
+
+  for (let i = 0; i < (items || []).length; i++) {
+    const rawItem = items[i];
+    if (!rawItem || typeof rawItem.description !== 'string') {
+      removedCount++;
+      continue;
+    }
+
+    const cleanedDesc = rawItem.description.replace(/\s+/g, ' ').trim();
+    const price = Number(Number(rawItem.price).toFixed(2));
+
+    const isDiscount = DISCOUNT_LINE_REGEX.test(cleanedDesc);
+    const hasAlpha = /[a-zA-Z]/.test(cleanedDesc);
+    const mlRes = classifyReceiptLine(`${cleanedDesc} ${price.toFixed(2)}`, {
+      yNorm: 0.5,
+      isAfterTotal: false,
+    });
+    const isStrongMlNoise =
+      !isDiscount &&
+      mlRes.label === 'NOISE' &&
+      mlRes.confidence >= 0.85;
+
+    if (
+      cleanedDesc.length < 2 ||
+      !hasAlpha ||
+      !Number.isFinite(price) ||
+      price === 0 ||
+      Math.abs(price) > 10_000_000 ||
+      (!isDiscount && price < 0) ||
+      (!isDiscount && isNonItemLine(cleanedDesc)) ||
+      isStrongMlNoise
+    ) {
+      removedCount++;
+      continue;
+    }
+
+    kept.push({
+      id: rawItem.id || `item_${kept.length + 1}_${Date.now()}`,
+      description: cleanedDesc,
+      price,
+      rawLine: rawItem.rawLine,
+    });
+  }
+
+  return { items: kept, removedCount };
+}
+
 export function extractMerchant(blocks: MLKitTextBlock[], defaultFallback: string = 'Scanned Receipt'): string {
   const allLines: MLKitTextLine[] = [];
   for (const block of blocks) {
@@ -387,15 +495,13 @@ export function extractMerchant(blocks: MLKitTextBlock[], defaultFallback: strin
     }
   }
 
-  // Sort lines by vertical position (y / top coordinate) ascending
   allLines.sort((a, b) => {
     const topA = a.frame?.top ?? 99999;
     const topB = b.frame?.top ?? 99999;
     return topA - topB;
   });
 
-  // Check top 12 lines for common store brand identifiers
-  const brandKeywords = /\b(?:savemore|sm\s*(?:supermarket|hypermarket|markets?|store|bonus)?|puregold|robinsons|walmart|wal-mart|7-eleven|alfamart|target|costco|meralco|starbucks|jollibee|mcdonald|kfc)\b/i;
+  const brandKeywords = /\b(?:savemore|sm\s*(?:supermarket|hypermarket|markets?|store|bonus)?|puregold|robinsons|mercury\s*drug|watsons|landers|s&r|walmart|wal-mart|7-eleven|alfamart|target|costco|meralco|maynilad|manila\s*water|pldt|globe|smart|converge|starbucks|jollibee|mcdonald|kfc|chowking|mang\s*inasal)\b/i;
   for (let i = 0; i < Math.min(12, allLines.length); i++) {
     const text = allLines[i].text.trim();
     if (brandKeywords.test(text) && !isNonItemLine(text)) {
@@ -403,7 +509,6 @@ export function extractMerchant(blocks: MLKitTextBlock[], defaultFallback: strin
     }
   }
 
-  // Fallback: pick first substantive line that doesn't look like an address, barcode, or metadata
   for (const line of allLines) {
     const text = line.text.trim();
     if (text.length >= 3 && !isNonItemLine(text) && /[a-zA-Z]/.test(text)) {
@@ -414,18 +519,12 @@ export function extractMerchant(blocks: MLKitTextBlock[], defaultFallback: strin
   return defaultFallback;
 }
 
-/**
- * Parses date formats: MM/DD/YYYY, DD-MM-YYYY, YYYY-MM-DD, MM/DD/YY, Month DD YYYY
- * Normalizes into ISO YYYY-MM-DD.
- */
 export function extractDate(fullText: string): string | null {
-  // Regex 1: YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = fullText.match(/\b(20\d{2})[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])\b/);
   if (isoMatch) {
     return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
   }
 
-  // Regex 2: MM/DD/YYYY or MM-DD-YYYY
   const mdyMatch = fullText.match(/\b(0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])[-/.](20\d{2})\b/);
   if (mdyMatch) {
     const m = mdyMatch[1].padStart(2, '0');
@@ -434,7 +533,6 @@ export function extractDate(fullText: string): string | null {
     return `${y}-${m}-${d}`;
   }
 
-  // Regex 3: DD-MM-YYYY or DD/MM/YYYY
   const dmyMatch = fullText.match(/\b(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.](20\d{2})\b/);
   if (dmyMatch) {
     const d = dmyMatch[1].padStart(2, '0');
@@ -443,7 +541,6 @@ export function extractDate(fullText: string): string | null {
     return `${y}-${m}-${d}`;
   }
 
-  // Regex 4: MM/DD/YY or DD/MM/YY (2-digit year)
   const shortYearMatch = fullText.match(/\b(0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])[-/.](2\d)\b/);
   if (shortYearMatch) {
     const m = shortYearMatch[1].padStart(2, '0');
@@ -452,12 +549,11 @@ export function extractDate(fullText: string): string | null {
     return `${y}-${m}-${d}`;
   }
 
-  // Regex 5: Named months (e.g. Oct 25, 2026 or 25 Oct 2026 or October 25 2026)
   const monthMap: Record<string, string> = {
     jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
     jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
     january: '01', february: '02', march: '03', april: '04', june: '06',
-    july: '07', august: '08', september: '09', october: '10', november: '11', december: '12'
+    july: '07', august: '08', september: '09', october: '10', november: '11', december: '12',
   };
 
   const namedMonthMatch = fullText.match(/\b([a-zA-Z]{3,9})\s+(\d{1,2})[,\s]+(20\d{2})\b/i) ||
@@ -478,104 +574,143 @@ export function extractDate(fullText: string): string | null {
   return null;
 }
 
-/**
- * Searches for keywords like 'Total', 'Amount Due', 'Subtotal', or 'Please Pay' and extracts
- * the numeric value. Handles both single-line and multi-column (two-block) receipt layouts.
- */
 export function extractTotalAmount(blocks: MLKitTextBlock[], rawText: string): number {
-  const totalKeywords = /\b(?:grand\s*total|total\s*amount(?:\s*due)?|amount\s*due|total\b|net\s*amount|please\s*pay(?:\s*on\s*or\s*before)?|balance\s*due)\b/i;
-  const subtotalKeywords = /\b(?:subtotal|sub-total)\b/i;
-  const paymentKeywords = /\b(?:offline\s*bdo|bdo\s*credit|visa|mastercard|debit\s*card|cash\s*tendered)\b/i;
+  const nonPayableTotalRegex = /\b(?:total\s*(?:items?|qty|quantity|pcs|pieces|count|units?|discount|savings?|tax|vat|points?|ref(?:erence)?)|vatable|vat-exempt|zero-rated)\b/i;
+  const grandTotalRegex = /\b(?:grand\s*total|total\s*amount(?:\s*due)?|total\s*due|amount\s*due|please\s*pay(?:\s*on\s*or\s*before)?|balance\s*due|net\s*total|net\s*amount|total\s*sales)\b/i;
+  const plainTotalRegex = /\btotal\b/i;
+  const subtotalRegex = /\b(?:subtotal|sub-total)\b/i;
+  const cashTenderedRegex = /\b(?:cash\s*tendered|amount\s*tendered)\b/i;
+  const changeDueRegex = /\bchange(?:\s*due)?\b/i;
+  const cardPaymentRegex = /\b(?:offline\s*bdo|bdo\s*credit|visa|mastercard|debit\s*card|gcash|maya|qrph)\b/i;
 
-  let grandTotalCandidate = 0;
-  let subtotalCandidate = 0;
-  let paymentCandidate = 0;
+  const extractPricesFromText = (lineText: string): { value: number; hasDecimal: boolean }[] => {
+    const cleaned = repairOcrPriceToken(lineText);
+    const matches = cleaned.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g);
+    if (!matches) return [];
+    const results: { value: number; hasDecimal: boolean }[] = [];
+    for (const m of matches) {
+      const val = parseCurrencyAmount(m);
+      if (val > 0 && val < 1_000_000) {
+        results.push({ value: val, hasDecimal: /\.\d{2}$/.test(m) });
+      }
+    }
+    return results;
+  };
 
-  // Flatten lines
-  const allLines: MLKitTextLine[] = [];
+  const isStandalonePriceLine = (lineText: string): boolean => {
+    const cleaned = repairOcrPriceToken(lineText).replace(/\s*(?:NV|VAT|[VEZTAB*])$/i, '').trim();
+    return /^(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)$/.test(cleaned);
+  };
+
+  const allBlockLines: MLKitTextLine[] = [];
   for (const block of blocks) {
     if (block.lines) {
-      allLines.push(...block.lines);
+      allBlockLines.push(...block.lines);
     }
   }
 
-  // Pass 1: Direct single-line regex match on block lines
-  for (const line of allLines) {
-    const text = line.text.trim();
-    if (totalKeywords.test(text)) {
-      const numMatches = text.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g);
-      if (numMatches) {
-        for (const m of numMatches) {
-          const val = parseCurrencyAmount(m);
-          if (val > grandTotalCandidate && val < 1000000) {
-            grandTotalCandidate = val;
-          }
-        }
+  const rawLines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
+  const scanLines = rawLines.length > 0 ? rawLines : allBlockLines.map(l => l.text.trim()).filter(Boolean);
+
+  interface TotalCandidate {
+    value: number;
+    hasDecimal: boolean;
+    tier: 1 | 2 | 3;
+    index: number;
+  }
+
+  const candidates: TotalCandidate[] = [];
+  let cashTendered = 0;
+  let changeDue = 0;
+  let cardPayment = 0;
+
+  for (let i = 0; i < scanLines.length; i++) {
+    const line = scanLines[i];
+    if (nonPayableTotalRegex.test(line)) continue;
+
+    let tier: 1 | 2 | 3 | null = null;
+    if (grandTotalRegex.test(line)) {
+      tier = 1;
+    } else if (subtotalRegex.test(line)) {
+      tier = 3;
+    } else if (plainTotalRegex.test(line)) {
+      tier = 2;
+    }
+
+    if (tier !== null) {
+      let prices = extractPricesFromText(line);
+      // Next-line lookahead when OCR splits label ("TOTAL") and amount ("₱1,862.95") onto 2 lines
+      if (prices.length === 0 && i + 1 < scanLines.length && isStandalonePriceLine(scanLines[i + 1])) {
+        prices = extractPricesFromText(scanLines[i + 1]);
       }
-    } else if (subtotalKeywords.test(text)) {
-      const numMatches = text.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g);
-      if (numMatches) {
-        for (const m of numMatches) {
-          const val = parseCurrencyAmount(m);
-          if (val > subtotalCandidate && val < 1000000) {
-            subtotalCandidate = val;
-          }
-        }
+      const decimalPrices = prices.filter(p => p.hasDecimal);
+      const chosen = decimalPrices.length > 0 ? decimalPrices[decimalPrices.length - 1] : prices[prices.length - 1];
+      if (chosen) {
+        candidates.push({ value: chosen.value, hasDecimal: chosen.hasDecimal, tier, index: i });
       }
-    } else if (paymentKeywords.test(text)) {
-      const numMatches = text.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g);
-      if (numMatches) {
-        for (const m of numMatches) {
-          const val = parseCurrencyAmount(m);
-          if (val > paymentCandidate && val < 1000000) {
-            paymentCandidate = val;
+      continue;
+    }
+
+    if (cashTenderedRegex.test(line)) {
+      const prices = extractPricesFromText(line);
+      const p = prices.find(x => x.hasDecimal) || prices[prices.length - 1];
+      if (p) cashTendered = p.value;
+    } else if (changeDueRegex.test(line)) {
+      const prices = extractPricesFromText(line);
+      const p = prices.find(x => x.hasDecimal) || prices[prices.length - 1];
+      if (p) changeDue = p.value;
+    } else if (cardPaymentRegex.test(line)) {
+      const prices = extractPricesFromText(line);
+      const p = prices.find(x => x.hasDecimal) || prices[prices.length - 1];
+      if (p) cardPayment = p.value;
+    }
+  }
+
+  // Multi-column bounding-frame lookup if no priority 1/2 candidate found inline or on next line
+  if (!candidates.some(c => c.tier <= 2) && allBlockLines.length > 0) {
+    for (let i = 0; i < allBlockLines.length; i++) {
+      const line = allBlockLines[i];
+      if (nonPayableTotalRegex.test(line.text) || !line.frame) continue;
+      let tier: 1 | 2 | 3 | null = null;
+      if (grandTotalRegex.test(line.text)) tier = 1;
+      else if (subtotalRegex.test(line.text)) tier = 3;
+      else if (plainTotalRegex.test(line.text)) tier = 2;
+      if (!tier) continue;
+
+      const centerY = line.frame.top + line.frame.height / 2;
+      const tol = Math.max(30, line.frame.height * 1.5);
+      for (const other of allBlockLines) {
+        if (!other.frame || other.frame.left < line.frame.left + 5) continue;
+        const diff = Math.abs((other.frame.top + other.frame.height / 2) - centerY);
+        if (diff <= tol) {
+          const prices = extractPricesFromText(other.text);
+          const chosen = prices.find(p => p.hasDecimal) || prices[prices.length - 1];
+          if (chosen) {
+            candidates.push({ value: chosen.value, hasDecimal: chosen.hasDecimal, tier, index: i });
           }
         }
       }
     }
   }
 
-  // Pass 2: Multi-column bounding frame alignment (Total label in left block, price in right block)
-  if (grandTotalCandidate === 0 && allLines.length > 0) {
-    for (const line of allLines) {
-      if (totalKeywords.test(line.text) && line.frame) {
-        const centerY = line.frame.top + line.frame.height / 2;
-        const tol = Math.max(30, line.frame.height * 1.5);
-        for (const other of allLines) {
-          if (!other.frame) continue;
-          if (other.frame.left < line.frame.left + 5) continue; // must be to the right
-          const diff = Math.abs((other.frame.top + other.frame.height / 2) - centerY);
-          if (diff <= tol) {
-            const val = parseCurrencyAmount(other.text);
-            if (val > grandTotalCandidate && val < 1000000) {
-              grandTotalCandidate = val;
-            }
-          }
-        }
-      }
-      if (grandTotalCandidate > 0) break;
+  for (const tier of [1, 2, 3] as const) {
+    const tierMatches = candidates.filter(c => c.tier === tier);
+    if (tierMatches.length === 0) continue;
+    const decimalMatches = tierMatches.filter(c => c.hasDecimal);
+    if (decimalMatches.length > 0) {
+      return decimalMatches[decimalMatches.length - 1].value;
     }
+    return tierMatches[tierMatches.length - 1].value;
   }
 
-  // Pass 3: Raw text lines fallback
-  if (grandTotalCandidate === 0) {
-    const rawLines = rawText.split('\n');
-    for (const line of rawLines) {
-      if (totalKeywords.test(line)) {
-        const numMatches = line.match(/(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g);
-        if (numMatches) {
-          for (const m of numMatches) {
-            const val = parseCurrencyAmount(m);
-            if (val > grandTotalCandidate && val < 1000000) {
-              grandTotalCandidate = val;
-            }
-          }
-        }
-      }
+  if (cashTendered > 0) {
+    if (changeDue > 0 && cashTendered >= changeDue) {
+      return Number((cashTendered - changeDue).toFixed(2));
     }
+    return cashTendered;
   }
 
-  return grandTotalCandidate || subtotalCandidate || paymentCandidate || 0;
+  return cardPayment || 0;
 }
 
 interface PriceItemBox {
@@ -591,55 +726,141 @@ interface DescItemBox {
   centerY: number;
 }
 
-/**
- * Builds a line-item parser supporting:
- * 1. Single-line item formats: "[+][Description] [Price]"
- * 2. Multi-line quantity headers: "2 X 61.75" followed by "DwnyFbconPessn6+1 123.50"
- * 3. Multi-column layouts where ML Kit separates descriptions and prices into distinct blocks
- * 4. Automatic suppression of footer metadata (AUTH CODE, ITEMS PURCHASED, MEMBER ID, etc.)
- */
-export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): ReceiptItem[] {
-  // Strategy 1: Check rawText lines (most accurate when lines have description and price together)
+const SUMMARY_SECTION_REGEX = /\b(?:subtotal|sub-total|grand\s*total|total\b|amount\s*due|please\s*pay)\b/i;
+
+export function extractLineItemsWithStats(
+  blocks: MLKitTextBlock[],
+  rawText?: string,
+  currencySymbol: string = '₱'
+): { items: ReceiptItem[]; filteredLinesCount: number } {
   const fullText = rawText || (blocks ? blocks.map(b => b.text).join('\n') : '');
   const rawLines = fullText.split('\n').map(l => l.trim()).filter(Boolean);
 
-  let hasHitTotal = false;
-  let pendingMult: { qty: number; unitPrice: number } | null = null;
+  let pendingMult: { qty: number; unitPrice: number; lineTotal?: number } | null = null;
+  let pendingDesc: string | null = null;
+  let filteredLinesCount = 0;
+  let hasPassedTotal = false;
   const singleLineItems: ReceiptItem[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
+    const yNorm = rawLines.length > 1 ? i / (rawLines.length - 1) : 0.5;
 
-    // Stop item parsing once summary/total section begins
-    if (/\b(?:subtotal|sub-total|grand\s*total|total\b|amount\s*due|please\s*pay)\b/i.test(line)) {
-      hasHitTotal = true;
+    // Only stop at summary/total section once we already parsed items OR passed the top header
+    if (SUMMARY_SECTION_REGEX.test(line) && (singleLineItems.length > 0 || i >= Math.floor(rawLines.length * 0.35))) {
+      hasPassedTotal = true;
+      filteredLinesCount += rawLines.length - i;
       break;
     }
-    if (hasHitTotal) break;
 
-    // Check for quantity multiplier line (e.g. "2 X 61.75", "4 X 25.25", "2 @ 40.00")
+    // Check for quantity multiplier line (e.g. "2 X 61.75", "3 X 15.50 46.50 V")
     const mult = parseMultiplier(line);
     if (mult) {
-      pendingMult = mult;
+      if (mult.lineTotal && mult.lineTotal > 0 && pendingDesc) {
+        const cleanDesc = cleanItemDescription(pendingDesc);
+        if (cleanDesc.length >= 2 && !isNonItemLine(cleanDesc)) {
+          singleLineItems.push({
+            id: `item_${singleLineItems.length + 1}_${Date.now()}`,
+            description: `${cleanDesc} (${mult.qty}x @ ${currencySymbol}${mult.unitPrice.toFixed(2)})`,
+            price: mult.lineTotal,
+            rawLine: `${pendingDesc} | ${line}`,
+          });
+        }
+        pendingDesc = null;
+        pendingMult = null;
+      } else {
+        pendingMult = mult;
+        pendingDesc = null;
+      }
       continue;
     }
 
-    if (isNonItemLine(line)) {
+    // Support 2-line split item: pending description on previous line + standalone price on this line
+    const repairedStandalone = repairOcrPriceToken(line).replace(/\s*(?:NV|VAT|[VEZTAB*])$/i, '').trim();
+    if (pendingDesc && /^-?(?:\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})$/.test(repairedStandalone)) {
+      const cleanDesc = cleanItemDescription(pendingDesc);
+      const isDiscount = DISCOUNT_LINE_REGEX.test(cleanDesc);
+      const splitPrice = parseCurrencyAmount(repairedStandalone, isDiscount);
+      if (cleanDesc.length >= 2 && splitPrice !== 0 && (!isNonItemLine(cleanDesc) || isDiscount)) {
+        singleLineItems.push({
+          id: `item_${singleLineItems.length + 1}_${Date.now()}`,
+          description: cleanDesc,
+          price: splitPrice,
+          rawLine: `${pendingDesc} | ${line}`,
+        });
+        pendingDesc = null;
+        pendingMult = null;
+        continue;
+      }
+    }
+
+    // Match item description + price (allowing OCR digit typos only when decimals exist; integers must be pure digits)
+    const itemMatch = line.match(
+      /^(.+?)\s+(?:[₱\$]|PHP|Php)?\s*(-?(?:(?:\d{1,3}(?:,\d{3})+|\d[\dOoIl|SsB]*)[.,]\s*[\dOoIl|SsB]{1,2}|\d{1,3}(?:,\d{3})+|\d+)|\(\s*[\d.,OoIl|SsB]+\s*\))(?:\s*(?:NV|VAT|[VEZTAB*]))?$/i
+    );
+
+    const hasCleanItemPricePattern = Boolean(
+      itemMatch && /[a-zA-Z]{2,}/.test(itemMatch[1]) && /\d+[.,]\s*[\dOoIl|SsB]{2}$/.test(itemMatch[2])
+    );
+
+    const nextLine = i + 1 < rawLines.length ? rawLines[i + 1] : '';
+    const nextIsSplitPriceOrMult = Boolean(
+      nextLine &&
+      (parseMultiplier(nextLine)?.lineTotal ||
+        /^-?(?:[₱\$]|PHP|Php)?\s*(?:\d{1,3}(?:,\d{3})+|\d+)[.,]\s*[\dOoIl|SsB]{2}(?:\s*(?:NV|VAT|[VEZTAB*]))?$/i.test(nextLine))
+    );
+
+    const mlClass = classifyReceiptLine(line, { yNorm, isAfterTotal: hasPassedTotal });
+    const isMlTotalStop =
+      mlClass.label === 'TOTAL' &&
+      mlClass.confidence >= 0.80 &&
+      yNorm >= 0.45 &&
+      singleLineItems.length > 0;
+
+    if (isMlTotalStop) {
+      hasPassedTotal = true;
+      filteredLinesCount += rawLines.length - i;
+      break;
+    }
+
+    // Never silently drop a clearly priced product line above the total unless ML noise confidence >= 0.90
+    const isMlNoise =
+      mlClass.label === 'NOISE' &&
+      ((!hasCleanItemPricePattern || yNorm > 0.72 || hasPassedTotal)
+        ? mlClass.confidence >= 0.78
+        : mlClass.confidence >= 0.90);
+
+    if (isNonItemLine(line) || isMlNoise) {
+      filteredLinesCount++;
       pendingMult = null;
+      pendingDesc = null;
       continue;
     }
 
-    // Match item description with price at the end
-    const itemMatch = line.match(/^(.+?)\s+(?:[₱\$\s]|PHP|Php)?((?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?))$/i);
-    if (itemMatch) {
-      const rawDesc = itemMatch[1];
-      const cleanDesc = cleanItemDescription(rawDesc);
-      const price = parseCurrencyAmount(itemMatch[2]);
+    if (itemMatch && (hasCleanItemPricePattern || !nextIsSplitPriceOrMult)) {
+      let rawDesc = itemMatch[1];
+      const isDiscount =
+        DISCOUNT_LINE_REGEX.test(rawDesc) ||
+        (mlClass.label === 'DISCOUNT' && mlClass.confidence >= 0.70);
+      const price = parseCurrencyAmount(itemMatch[2], isDiscount);
 
-      if (cleanDesc.length >= 2 && price > 0 && !isNonItemLine(cleanDesc)) {
-        let desc = cleanDesc;
+      // Preserve leading quantity prefix (e.g. "2x Bottled Water" or "2 Bottled Water")
+      let leadingQtySuffix = '';
+      const qtyPrefixMatch = rawDesc.match(/^\s*(\d{1,3})\s*[xX*]?\s+([a-zA-Z].+)$/);
+      if (qtyPrefixMatch && !pendingMult) {
+        const q = parseInt(qtyPrefixMatch[1], 10);
+        if (q >= 1 && q <= 999) {
+          leadingQtySuffix = ` (${q}x)`;
+          rawDesc = qtyPrefixMatch[2];
+        }
+      }
+
+      const cleanDesc = cleanItemDescription(rawDesc);
+
+      if (cleanDesc.length >= 2 && price !== 0 && (!isNonItemLine(cleanDesc) || isDiscount)) {
+        let desc = `${cleanDesc}${leadingQtySuffix}`;
         if (pendingMult) {
-          desc = `${cleanDesc} (${pendingMult.qty}x @ ₱${pendingMult.unitPrice.toFixed(2)})`;
+          desc = `${cleanDesc} (${pendingMult.qty}x @ ${currencySymbol}${pendingMult.unitPrice.toFixed(2)})`;
         }
         singleLineItems.push({
           id: `item_${singleLineItems.length + 1}_${Date.now()}`,
@@ -648,16 +869,23 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
           rawLine: line,
         });
         pendingMult = null;
+        pendingDesc = null;
         continue;
       }
     }
 
+    // Track standalone description line in case the next line is `qty X unitPrice lineTotal`
+    if (/[a-zA-Z]{2,}/.test(line) && !isNonItemLine(line)) {
+      pendingDesc = line;
+    } else {
+      pendingDesc = null;
+    }
     pendingMult = null;
   }
 
-  // If Strategy 1 successfully extracted items, return them
   if (singleLineItems.length >= 2) {
-    return singleLineItems;
+    const sanitized = sanitizeAndFilterItems(singleLineItems);
+    return { items: sanitized.items, filteredLinesCount: filteredLinesCount + sanitized.removedCount };
   }
 
   // Strategy 2: Multi-column bounding frame alignment
@@ -667,13 +895,14 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
   }
 
   if (allLines.length === 0) {
-    return singleLineItems;
+    const sanitized = sanitizeAndFilterItems(singleLineItems);
+    return { items: sanitized.items, filteredLinesCount: filteredLinesCount + sanitized.removedCount };
   }
 
-  // Identify where total/subtotal starts vertically to avoid parsing footer metadata
   let totalBoundaryY = 999999;
-  for (const line of allLines) {
-    if (/\b(?:subtotal|sub-total|grand\s*total|total\b|amount\s*due|please\s*pay)\b/i.test(line.text) && line.frame) {
+  for (let i = 0; i < allLines.length; i++) {
+    const line = allLines[i];
+    if (SUMMARY_SECTION_REGEX.test(line.text) && line.frame && i >= Math.floor(allLines.length * 0.25)) {
       if (line.frame.top < totalBoundaryY) {
         totalBoundaryY = line.frame.top;
       }
@@ -683,13 +912,16 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
   const descCandidates: DescItemBox[] = [];
   const priceCandidates: PriceItemBox[] = [];
   const multiplierLines: { text: string; centerY: number; frame: BoundingFrame; mult: { qty: number; unitPrice: number } | null }[] = [];
+  let multiColFiltered = 0;
 
   for (const line of allLines) {
     const text = line.text.trim();
     if (!line.frame) continue;
 
-    // Skip lines below total boundary for item parsing
-    if (line.frame.top >= totalBoundaryY) continue;
+    if (line.frame.top >= totalBoundaryY) {
+      multiColFiltered++;
+      continue;
+    }
 
     if (isMultiplierLine(text)) {
       multiplierLines.push({
@@ -701,8 +933,10 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
       continue;
     }
 
-    // Check if line is purely a price
-    const cleanNum = text.replace(/^[₱\$\s]|PHP|Php/gi, '').trim();
+    const cleanNum = text
+      .replace(/^(?:[₱\$]|PHP|Php)\s*/gi, '')
+      .replace(/\s*(?:NV|VAT|[VEZTAB*])$/i, '')
+      .trim();
     if (/^\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?$/.test(cleanNum)) {
       const pVal = parseCurrencyAmount(cleanNum);
       if (pVal > 0 && pVal < 500000) {
@@ -719,6 +953,8 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
         frame: line.frame,
         centerY: line.frame.top + line.frame.height / 2,
       });
+    } else if (isNonItemLine(text)) {
+      multiColFiltered++;
     }
   }
 
@@ -757,7 +993,7 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
         if (mult.centerY < desc.centerY && (desc.centerY - mult.centerY) <= desc.frame.height * 2.5) {
           usedMultIndices.add(m);
           if (mult.mult) {
-            multInfo = ` (${mult.mult.qty}x @ ₱${mult.mult.unitPrice.toFixed(2)})`;
+            multInfo = ` (${mult.mult.qty}x @ ${currencySymbol}${mult.mult.unitPrice.toFixed(2)})`;
           }
           break;
         }
@@ -774,58 +1010,101 @@ export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): Re
     }
   }
 
-  // Return whichever strategy yielded more items
-  return multiColumnItems.length > singleLineItems.length ? multiColumnItems : singleLineItems;
+  if (multiColumnItems.length > singleLineItems.length) {
+    const sanitized = sanitizeAndFilterItems(multiColumnItems);
+    return { items: sanitized.items, filteredLinesCount: multiColFiltered + sanitized.removedCount };
+  }
+  const sanitized = sanitizeAndFilterItems(singleLineItems);
+  return { items: sanitized.items, filteredLinesCount: filteredLinesCount + sanitized.removedCount };
+}
+
+export function extractLineItems(blocks: MLKitTextBlock[], rawText?: string): ReceiptItem[] {
+  return extractLineItemsWithStats(blocks, rawText).items;
 }
 
 // ---------------------------------------------------------------------------
-// Specialized Utility Bill / Meralco OCR Parser
+// Specialized Utility Bill / Meralco & Telecom/Water OCR Parsers
 // ---------------------------------------------------------------------------
 
-/**
- * Checks if the OCR text corresponds to a Meralco electric bill or similar utility bill.
- */
 export function isMeralcoBill(rawText: string): boolean {
   const lower = rawText.toLowerCase();
   if (lower.includes('meralco') || lower.includes('manila electric')) {
     return true;
   }
+  // Never misclassify explicitly named water/telecom bills as Meralco
+  if (/\b(?:maynilad|manila\s*water|primewater|pldt|globe|smart|converge|sky)\b/i.test(lower)) {
+    return false;
+  }
+  const electricSpecificKeys = new Set(['generation', 'transmission', 'system_loss', 'distribution', 'fit_all', 'gea_all']);
   const matchedCategories = MERALCO_CHARGE_CATEGORIES.filter(cat =>
     cat.patterns.some(p => p.test(lower))
   );
-  if (matchedCategories.length >= 3) {
+  const electricMatches = matchedCategories.filter(cat => electricSpecificKeys.has(cat.key));
+  if (matchedCategories.length >= 3 && electricMatches.length >= 2) {
     return true;
   }
   const hasTotal = /please\s*pay|total\s*amount\s*due|amount\s*due/i.test(lower);
-  return hasTotal && matchedCategories.length >= 2;
+  return hasTotal && electricMatches.length >= 2;
 }
 
-/**
- * Parses a Meralco electricity utility bill from ML Kit OCR results or raw text.
- * Applies the period validation step and /100 division fallback to:
- * 1. The "Please Pay" / "Total Amount Due" total
- * 2. All individual Meralco charge categories (including subsidies/negative numbers and zero charges)
- */
-export function parseMeralcoBill(
+export function isUtilityBillText(rawText: string): boolean {
+  if (isMeralcoBill(rawText)) return true;
+  const lower = rawText.toLowerCase();
+  const hasProvider = /\b(?:maynilad|manila\s*water|primewater|pldt|globe\s*(?:telecom|at\s*home|postpaid)?|smart\s*(?:communications|postpaid)?|converge|sky\s*(?:cable|fiber))\b/i.test(lower);
+  const utilitySpecificKeys = new Set([
+    'basic_charge',
+    'environmental_charge',
+    'sewerage_charge',
+    'maintenance_service',
+    'fcda',
+    'monthly_service_fee',
+    'plan_charge',
+    'add_ons',
+    'installation_fee',
+    'late_payment_fee',
+  ]);
+  const matchedSpecific = GENERAL_UTILITY_CHARGE_CATEGORIES.filter(
+    cat => utilitySpecificKeys.has(cat.key) && cat.patterns.some(p => p.test(lower))
+  );
+  if (hasProvider && matchedSpecific.length >= 1) return true;
+  const hasTotal = /please\s*pay|total\s*amount\s*due|amount\s*due/i.test(lower);
+  return hasTotal && matchedSpecific.length >= 2;
+}
+
+function detectUtilityProvider(rawText: string): string {
+  const lower = rawText.toLowerCase();
+  if (lower.includes('meralco') || lower.includes('manila electric')) return 'MERALCO';
+  if (lower.includes('maynilad')) return 'MAYNILAD';
+  if (lower.includes('manila water')) return 'MANILA WATER';
+  if (lower.includes('primewater')) return 'PRIMEWATER';
+  if (lower.includes('pldt')) return 'PLDT';
+  if (lower.includes('converge')) return 'CONVERGE';
+  if (lower.includes('globe')) return 'GLOBE';
+  if (lower.includes('smart')) return 'SMART';
+  if (lower.includes('sky')) return 'SKY';
+  return 'UTILITY BILL';
+}
+
+export function parseUtilityBill(
   input: MLKitRecognitionResult | string,
-  currencySymbol: string = '₱'
+  currencySymbol: string = '₱',
+  chargeDefs: MeralcoChargeCategoryDef[] = GENERAL_UTILITY_CHARGE_CATEGORIES
 ): ParsedMeralcoBill {
   const rawText = typeof input === 'string' ? input : input.text || '';
   const blocks = typeof input === 'string' ? [] : input.blocks || [];
   const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
+  const providerName = detectUtilityProvider(rawText);
 
-  // 1. Account Number Extraction
   let accountNumber: string | null = null;
-  const accMatch = rawText.match(/\b(?:account\s*(?:no|#|num)?[:\s]*)(\d{4}[-\s]?\d{4}[-\s]?\d{4}|\d{10,12})\b/i);
+  const accMatch = rawText.match(/\b(?:account\s*(?:no|#|num)?[:\s]*)(\d{4}[-\s]?\d{4}[-\s]?\d{4}|\d{8,14})\b/i);
   if (accMatch) {
     accountNumber = accMatch[1].replace(/[-\s]/g, '');
   }
 
-  // 2. Dates Extraction (Bill Date, Due Date)
   let billDate: string | null = null;
   let dueDate: string | null = null;
 
-  const billDateMatch = rawText.match(/bill\s*date[:\s]*([a-zA-Z0-9\s,/-]+)/i);
+  const billDateMatch = rawText.match(/(?:bill|statement)\s*date[:\s]*([a-zA-Z0-9\s,/-]+)/i);
   if (billDateMatch) {
     billDate = extractDate(billDateMatch[1]);
   }
@@ -835,11 +1114,9 @@ export function parseMeralcoBill(
   }
   if (!billDate) billDate = extractDate(rawText);
 
-  // 3. Extract "Please Pay" / "Total Amount Due" Total
   const pleasePayRegex = /\b(?:please\s*pay(?:\s*on\s*or\s*before)?|total\s*amount\s*due|total\s*current\s*amount|total\b|amount\s*due)\b/i;
   let pleasePayResult: ValidatedAmountResult = { amount: 0, rawString: '', hasPeriod: false, wasAdjustedByFallback: false };
 
-  // Pass A: Check same line for total amount
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (pleasePayRegex.test(line)) {
@@ -854,7 +1131,6 @@ export function parseMeralcoBill(
     }
   }
 
-  // Pass B: Bounding frame alignment for Total Amount Due (two-column layout)
   if (pleasePayResult.amount === 0 && blocks.length > 0) {
     const allBlockLines: MLKitTextLine[] = [];
     for (const b of blocks) {
@@ -884,7 +1160,6 @@ export function parseMeralcoBill(
     }
   }
 
-  // Pass C: Fallback to next line in lines array
   if (pleasePayResult.amount === 0) {
     for (let i = 0; i < lines.length; i++) {
       if (pleasePayRegex.test(lines[i]) && i + 1 < lines.length) {
@@ -900,13 +1175,11 @@ export function parseMeralcoBill(
     }
   }
 
-  // 4. Extract All Individual Meralco Charge Categories
   const charges: Record<string, MeralcoChargeItem> = {};
   const chargesList: MeralcoChargeItem[] = [];
 
-  // Strategy 1: Check lines where label and price are together
   const lineMatchedItems: MeralcoChargeItem[] = [];
-  for (const catDef of MERALCO_CHARGE_CATEGORIES) {
+  for (const catDef of chargeDefs) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (!catDef.patterns.some(p => p.test(line))) continue;
@@ -928,20 +1201,19 @@ export function parseMeralcoBill(
     }
   }
 
-  if (lineMatchedItems.length >= 3) {
+  if (lineMatchedItems.length >= 2) {
     for (const item of lineMatchedItems) {
       charges[item.key] = item;
       chargesList.push(item);
     }
   } else if (blocks.length > 0) {
-    // Strategy 2: Multi-column bounding box search with best candidate pairing
     const allBlockLines: MLKitTextLine[] = [];
     for (const b of blocks) {
       if (b.lines) allBlockLines.push(...b.lines);
     }
 
     const usedPriceIndices = new Set<number>();
-    for (const catDef of MERALCO_CHARGE_CATEGORIES) {
+    for (const catDef of chargeDefs) {
       let bestCandidate: { idx: number; item: MeralcoChargeItem } | null = null;
       let minDiff = 9999;
 
@@ -970,7 +1242,7 @@ export function parseMeralcoBill(
                   rawString: valRes.rawString,
                   hasPeriod: valRes.hasPeriod,
                   wasAdjustedByFallback: valRes.wasAdjustedByFallback,
-                }
+                },
               };
             }
           }
@@ -985,39 +1257,54 @@ export function parseMeralcoBill(
     }
   }
 
-  // 5. Total from individual charges & confidence score calculation
-  const totalFromCharges = Number(chargesList.reduce((sum, item) => sum + item.amount, 0).toFixed(2));
+  let totalFromCharges = Number(chargesList.reduce((sum, item) => sum + item.amount, 0).toFixed(2));
+
+  if (pleasePayResult.amount > 0 && pleasePayResult.hasPeriod && totalFromCharges > 0 && chargesList.some(c => c.wasAdjustedByFallback)) {
+    const candidateSum = Number(
+      chargesList
+        .reduce((sum, item) => sum + (item.wasAdjustedByFallback ? item.amount * 100 : item.amount), 0)
+        .toFixed(2)
+    );
+    const currentDiff = Math.abs(pleasePayResult.amount - totalFromCharges);
+    const candidateDiff = Math.abs(pleasePayResult.amount - candidateSum);
+    if (candidateDiff < currentDiff * 0.25 && candidateDiff <= pleasePayResult.amount * 0.25) {
+      for (const item of chargesList) {
+        if (item.wasAdjustedByFallback) {
+          item.amount = Number((item.amount * 100).toFixed(2));
+          item.wasAdjustedByFallback = false;
+        }
+      }
+      totalFromCharges = candidateSum;
+    }
+  }
 
   let confidenceScore = 0.5;
   if (pleasePayResult.amount > 0 && totalFromCharges > 0) {
     const diff = Math.abs(pleasePayResult.amount - totalFromCharges);
     if (diff < 1.0) {
-      confidenceScore = 1.0; // High confidence: Breakdown sum exactly reconciles with Please Pay
+      confidenceScore = 1.0;
     } else if (diff < 10.0) {
       confidenceScore = 0.85;
     }
   }
 
-  // Map individual Meralco charge categories into ReceiptItem list
   const receiptItems: ReceiptItem[] = chargesList.map((item, idx) => {
     const isNeg = item.amount < 0;
-    const formattedPrice = isNeg 
-      ? `-${currencySymbol}${Math.abs(item.amount).toFixed(2)}` 
+    const formattedPrice = isNeg
+      ? `-${currencySymbol}${Math.abs(item.amount).toFixed(2)}`
       : `${currencySymbol}${item.amount.toFixed(2)}`;
     return {
-      id: `meralco_${item.key}_${Date.now()}_${idx}`,
+      id: `utility_${item.key}_${Date.now()}_${idx}`,
       description: item.label,
       price: item.amount,
-      rawLine: `${item.label}: ${formattedPrice}${item.wasAdjustedByFallback ? ' (centavos restored)' : ''}`
+      rawLine: `${item.label}: ${formattedPrice}${item.wasAdjustedByFallback ? ' (centavos restored)' : ''}`,
     };
   });
 
-  // Determine final total
   const finalTotal = pleasePayResult.amount > 0 ? pleasePayResult.amount : totalFromCharges;
 
-  // Generate formatted notes
   const notesLines: string[] = [];
-  notesLines.push('=== UTILITY BILL: MERALCO ===');
+  notesLines.push(`=== UTILITY BILL: ${providerName} ===`);
   if (accountNumber) notesLines.push(`Account No: ${accountNumber}`);
   if (billDate) notesLines.push(`Bill Date: ${billDate}`);
   if (dueDate) notesLines.push(`Due Date: ${dueDate}`);
@@ -1025,8 +1312,8 @@ export function parseMeralcoBill(
   notesLines.push('BREAKDOWN OF CHARGES:');
   for (const c of chargesList) {
     const fallbackFlag = c.wasAdjustedByFallback ? ' [missing period fixed]' : '';
-    const formattedVal = c.amount < 0 
-      ? `-${currencySymbol}${Math.abs(c.amount).toFixed(2)}` 
+    const formattedVal = c.amount < 0
+      ? `-${currencySymbol}${Math.abs(c.amount).toFixed(2)}`
       : `${currencySymbol}${c.amount.toFixed(2)}`;
     notesLines.push(`• ${c.label}: ${formattedVal}${fallbackFlag}`);
   }
@@ -1035,14 +1322,17 @@ export function parseMeralcoBill(
   const pleasePayFallbackFlag = pleasePayResult.wasAdjustedByFallback ? ' [missing period fixed]' : '';
   notesLines.push(`PLEASE PAY: ${currencySymbol}${finalTotal.toFixed(2)}${pleasePayFallbackFlag}`);
 
+  const filteredLinesCount = Math.max(0, lines.length - chargesList.length);
+
   return {
-    merchant: 'MERALCO',
+    merchant: providerName,
     date: dueDate || billDate || new Date().toISOString().split('T')[0],
     totalAmount: finalTotal,
     items: receiptItems,
     rawText,
     formattedNotes: notesLines.join('\n'),
     isUtilityBill: true,
+    categoryHint: 'Bills & Utilities',
     accountNumber,
     dueDate,
     pleasePayTotal: finalTotal,
@@ -1053,16 +1343,21 @@ export function parseMeralcoBill(
     chargesList,
     totalFromCharges,
     confidenceScore,
+    filteredLinesCount,
   };
+}
+
+export function parseMeralcoBill(
+  input: MLKitRecognitionResult | string,
+  currencySymbol: string = '₱'
+): ParsedMeralcoBill {
+  return parseUtilityBill(input, currencySymbol, MERALCO_CHARGE_CATEGORIES);
 }
 
 // ---------------------------------------------------------------------------
 // Formatted Notes & Master Receipt Parser
 // ---------------------------------------------------------------------------
 
-/**
- * Formats extracted receipt data into a clean, human-readable note string.
- */
 export function generateFormattedNotes(
   merchant: string,
   date: string | null,
@@ -1080,7 +1375,10 @@ export function generateFormattedNotes(
   let breakdownSum = 0;
   if (items.length > 0) {
     for (const item of items) {
-      lines.push(`• ${item.description}: ${currencySymbol}${item.price.toFixed(2)}`);
+      const formattedVal = item.price < 0
+        ? `-${currencySymbol}${Math.abs(item.price).toFixed(2)}`
+        : `${currencySymbol}${item.price.toFixed(2)}`;
+      lines.push(`• ${item.description}: ${formattedVal}`);
       breakdownSum += item.price;
     }
     lines.push('------------------------------');
@@ -1091,29 +1389,25 @@ export function generateFormattedNotes(
   return lines.join('\n');
 }
 
-/**
- * Master parser function taking an ML Kit OCR response and extracting all required receipt fields.
- * Automatically detects Meralco and utility bills to apply the centavo fallback to
- * "Please Pay" total and all individual charge categories.
- */
 export function parseReceipt(ocrResult: MLKitRecognitionResult, currencySymbol: string = '₱'): ParsedReceipt {
   const blocks = ocrResult.blocks || [];
   const rawText = ocrResult.text || '';
 
-  // If detected as a Meralco / utility bill, use the specialized utility bill parser
   if (isMeralcoBill(rawText)) {
     return parseMeralcoBill(ocrResult, currencySymbol);
+  }
+  if (isUtilityBillText(rawText)) {
+    return parseUtilityBill(ocrResult, currencySymbol, GENERAL_UTILITY_CHARGE_CATEGORIES);
   }
 
   const merchant = extractMerchant(blocks);
   const extractedDate = extractDate(rawText);
   const date = extractedDate || new Date().toISOString().split('T')[0];
   const totalAmount = extractTotalAmount(blocks, rawText);
-  const items = extractLineItems(blocks, rawText);
+  const { items, filteredLinesCount } = extractLineItemsWithStats(blocks, rawText, currencySymbol);
 
-  // If totalAmount was 0, but items were found, sum of items can serve as calculated total
-  const finalTotal = totalAmount > 0 
-    ? totalAmount 
+  const finalTotal = totalAmount > 0
+    ? totalAmount
     : Number(items.reduce((sum, item) => sum + item.price, 0).toFixed(2));
 
   const formattedNotes = generateFormattedNotes(merchant, date, finalTotal, items, currencySymbol);
@@ -1124,6 +1418,7 @@ export function parseReceipt(ocrResult: MLKitRecognitionResult, currencySymbol: 
     totalAmount: finalTotal,
     items,
     rawText,
-    formattedNotes
+    formattedNotes,
+    filteredLinesCount,
   };
 }
