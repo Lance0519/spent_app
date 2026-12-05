@@ -3,11 +3,14 @@ name: Build Android APK
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   workflow_dispatch: # Allows manual trigger from GitHub UI
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Repository
@@ -68,3 +71,15 @@ jobs:
           name: Spent-App-Release-APK
           path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 14
+
+      - name: Prepare Versioned Release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: cp android/app/build/outputs/apk/release/app-release.apk "SPENT-${GITHUB_REF_NAME}.apk"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SPENT ${{ github.ref_name }}
+          generate_release_notes: true
+          files: SPENT-${{ github.ref_name }}.apk
